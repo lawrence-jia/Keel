@@ -1,4 +1,4 @@
-import com.conductor.sdk.*;
+import com.keel.sdk.*;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
@@ -17,8 +17,8 @@ public class TextMetricsWorker extends AbstractHostedAgent {
     }
 
     public static void main(String[] args) throws Exception {
-        int port = Integer.parseInt(System.getenv().getOrDefault("CONDUCTOR_WORKER_PORT", "9095"));
-        try (var worker = new ConductorAgentWorker("text-team", "127.0.0.1", port,
+        int port = Integer.parseInt(System.getenv().getOrDefault("KEEL_WORKER_PORT", "9095"));
+        try (var worker = new KeelAgentWorker("text-team", "127.0.0.1", port,
                 System.getenv("WORKER_KEY"), "127.0.0.1", 0, List.of(new TextMetricsWorker()), List.of())) {
             worker.start();
             if (!worker.registerNow()) throw new IllegalStateException("Registration rejected");

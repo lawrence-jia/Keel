@@ -1,13 +1,13 @@
 <project xmlns="http://maven.apache.org/POM/4.0.0">
   <modelVersion>4.0.0</modelVersion>
-  <groupId>com.conductor</groupId>
-  <artifactId>conductor-parent</artifactId>
+  <groupId>com.keel</groupId>
+  <artifactId>keel-parent</artifactId>
   <version>0.1.0</version>
   <packaging>pom</packaging>
   <modules>
-    <module>conductor-protocol</module>
-    <module>conductor-sdk</module>
-    <module>conductor-server</module>
+    <module>keel-protocol</module>
+    <module>keel-sdk</module>
+    <module>keel-server</module>
   </modules>
   <properties>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>

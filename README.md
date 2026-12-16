@@ -1,6 +1,6 @@
-# Conductor
+# Keel
 
-Conductor 是企业内部共享的 Agent 运行基座。部门通过管理接口申请稳定的 `agentId`，配置 Agent，按需发布自定义 Java 模块。基座统一承接调用流量，管理身份、权限、会话、记忆和执行过程。
+Keel 是企业内部共享的 Agent 运行基座。部门通过管理接口申请稳定的 `agentId`，配置 Agent，按需发布自定义 Java 模块。基座统一承接调用流量，管理身份、权限、会话、记忆和执行过程。
 
 **业务应用在调用前完成资源授权、数据筛选和输入拼接。每轮只向基座提交三个 ID 和一条最终 query。**
 
@@ -27,13 +27,13 @@ client.query(userId, agentId, sessionId, query);
 
 ```mermaid
 flowchart TB
-    Dev[部门开发者或 CI] -->|申请与发布| Admin[Conductor 管理接口]
+    Dev[部门开发者或 CI] -->|申请与发布| Admin[Keel 管理接口]
     Dev -->|上传模块| Repo[(制品仓库)]
-    Admin -->|记录归属、版本和目标环境| DB[(Conductor 数据库)]
+    Admin -->|记录归属、版本和目标环境| DB[(Keel 数据库)]
     Admin -->|下发发布任务| Loader
     Repo -->|按摘要获取制品| Loader
     App[上层业务应用] -->|三个 ID 和 query| Entry
-    subgraph JVM [Conductor 实例 · 同一 JVM]
+    subgraph JVM [Keel 实例 · 同一 JVM]
         Entry[调用入口与权限校验] --> Registry[本地 Agent 注册表]
         Registry --> Runtime[Agent 执行引擎]
         Loader[Koupleless 模块管理] --> A[模块 A · 独立 Spring 容器]
@@ -49,7 +49,7 @@ flowchart TB
     Runtime -->|进度与结果| App
 ```
 
-[Koupleless](https://github.com/koupleless/koupleless) 管理模块装载、启动和卸载。每个业务模块有独立的 ClassLoader 和 SpringContext。Conductor 管理 Agent 身份、发布记录、Bean 绑定、流量切换和运行数据。一个基座实例可以装载多个部门模块，一个模块可以提供多个 Agent。
+[Koupleless](https://github.com/koupleless/koupleless) 管理模块装载、启动和卸载。每个业务模块有独立的 ClassLoader 和 SpringContext。Keel 管理 Agent 身份、发布记录、Bean 绑定、流量切换和运行数据。一个基座实例可以装载多个部门模块，一个模块可以提供多个 Agent。
 
 | 通信场景 | 方式 | 传递的信息 |
 | --- | --- | --- |
@@ -66,7 +66,7 @@ flowchart TB
 部门开发者使用企业身份登录控制台，选择有创建权限的部门，填写名称和描述。控制台与自动化脚本使用同一个管理接口。
 
 ```http
-POST /api/conductor/agents
+POST /api/keel/agents
 Authorization: Bearer <developer-token>
 Content-Type: application/json
 
@@ -77,7 +77,7 @@ Content-Type: application/json
 }
 ```
 
-Conductor 校验操作者在该部门的创建权限，生成全局唯一 ID，持久化 Agent 归属和创建记录，返回以下结果。
+Keel 校验操作者在该部门的创建权限，生成全局唯一 ID，持久化 Agent 归属和创建记录，返回以下结果。
 
 ```json
 {
@@ -95,7 +95,7 @@ Conductor 校验操作者在该部门的创建权限，生成全局唯一 ID，�
 业务方填写系统提示词并选择有权使用的模型。发布配置时，基座为该 ID 构建默认 Agent 实例，完成与模块相同的注册和就绪检查。以下为首次发布的示例。
 
 ```http
-POST /api/conductor/releases
+POST /api/keel/releases
 Authorization: Bearer <publisher-token>
 Content-Type: application/json
 
@@ -111,7 +111,7 @@ Content-Type: application/json
 
 ### 按需提供 Java 扩展
 
-需要自定义行为时，业务方创建 Koupleless 模块，依赖由基座提供的 `conductor-api`。共享接口和跨模块传递的数据类型由基座统一加载，模块构建时排除重复副本。部门内部的实现类和私有依赖留在模块内。
+需要自定义行为时，业务方创建 Koupleless 模块，依赖由基座提供的 `keel-api`。共享接口和跨模块传递的数据类型由基座统一加载，模块构建时排除重复副本。部门内部的实现类和私有依赖留在模块内。
 
 下面沿用已申请的写作助手，只替换推理上下文。模块声明稳定的 Bean 名，平台 ID 由发布配置绑定，代码中无需硬编码。
 
@@ -150,10 +150,10 @@ public final class WritingAgent extends AbstractAgent {
 mvn clean package
 ```
 
-构建产物示例为 `target/writing-module-1.1.0-ark-biz.jar`。CI 将产物上传到内部制品仓库，记录不可变的制品地址和 SHA-256 摘要，再向 Conductor 提交发布单。
+构建产物示例为 `target/writing-module-1.1.0-ark-biz.jar`。CI 将产物上传到内部制品仓库，记录不可变的制品地址和 SHA-256 摘要，再向 Keel 提交发布单。
 
 ```http
-POST /api/conductor/releases
+POST /api/keel/releases
 Authorization: Bearer <publisher-token>
 Content-Type: application/json
 
@@ -193,7 +193,7 @@ arkctl deploy target/writing-module-1.1.0-ark-biz.jar
 ```mermaid
 sequenceDiagram
     participant D as 部门或 CI
-    participant C as Conductor 管理接口
+    participant C as Keel 管理接口
     participant K as Koupleless
     participant R as 实例注册表
     participant T as 调用路由
@@ -214,12 +214,12 @@ sequenceDiagram
     end
 ```
 
-1. **安装模块**。Koupleless 初始化模块的类加载器和 Spring 容器。Conductor 在模块启动完成后处理该版本的绑定清单。
+1. **安装模块**。Koupleless 初始化模块的类加载器和 Spring 容器。Keel 在模块启动完成后处理该版本的绑定清单。
 2. **发现实现**。基座通过跨模块服务发现机制（如 `SpringServiceFinder`）按模块及版本查找共享 Agent 接口的实现，再按 Bean 名匹配。缺失、歧义、接口不兼容或归属冲突都应阻止上线。
 3. **登记实例**。数据库保存期望版本和发布记录。每个 JVM 的本地注册表保存 `agentId + releaseId` 对应的 Java 实例引用。新版本先作为候选登记，不覆盖正在服务的版本。
 4. **校验并接流量**。检查必需配置、模型和工具授权，执行最小探测。单机确认本机可用后启用路由，多实例只将请求发给目标版本已就绪的节点。切换成功后发布状态更新为 `READY`。
 
-**业务方以发布结果和实际可调用性验收。** 查询 `GET /api/conductor/releases/rel_102`，确认目标环境、Agent ID 和生效版本均符合预期，再用已获授权的测试身份发起一次请求。
+**业务方以发布结果和实际可调用性验收。** 查询 `GET /api/keel/releases/rel_102`，确认目标环境、Agent ID 和生效版本均符合预期，再用已获授权的测试身份发起一次请求。
 
 ```json
 {
@@ -242,7 +242,7 @@ sequenceDiagram
 | 参数 | 来源 | 用途 |
 | --- | --- | --- |
 | `userId` | 业务应用或企业身份系统 | 标识最终用户，必须与可信身份匹配 |
-| `agentId` | Conductor 创建 Agent 时返回 | 查找有权访问的 Agent 和当前生效版本 |
+| `agentId` | Keel 创建 Agent 时返回 | 查找有权访问的 Agent 和当前生效版本 |
 | `sessionId` | 业务方 | 决定哪些轮次共享会话历史，基座无需理解其业务含义 |
 | `query` | 业务方准备的最终文本 | 可以是用户原话，也可以包含已筛选的参考资料和约束 |
 
@@ -295,10 +295,10 @@ SDK 为每次逻辑提交生成 `requestId`，网络重试复用同一标识。�
 
 | 代码入口 | 当前行为 |
 | --- | --- |
-| [HTTP 入口](conductor-server/src/main/java/com/conductor/AgentController.java) · [请求服务](conductor-server/src/main/java/com/conductor/AgentStreamService.java) | `POST /api/conductor/agent/ask` 从凭证解析用户，接收 `agentId`、`question` 和调用方生成的 `requestId`。首轮返回 `conversationId`，续聊时回传。整段输入去除首尾空白后长度上限为 4000 |
-| [执行引擎](conductor-server/src/main/java/com/conductor/HostedAgentExecutionEngine.java) · [输入预算](conductor-server/src/main/java/com/conductor/ModelInput.java) | 默认工具步数为 4。推理前按 UTF-8 字节检查消息及工具定义，默认上限 64000 字节，优先移除较早的完整轮次 |
-| [记忆引擎](conductor-server/src/main/java/com/conductor/memory/DefaultMemoryEngine.java) · [记忆存储](conductor-server/src/main/java/com/conductor/memory/MemoryStore.java) | 默认预选最近 6 轮、最多 10000 字节的历史，支持事实确认和版本检查 |
-| [运行表](conductor-server/src/main/resources/runtime.sql) · [记忆表](conductor-server/src/main/resources/memory.sql) · [配置](conductor-server/src/main/resources/application.properties) | 基座独立数据源。默认使用本地 H2，可配置 PostgreSQL |
+| [HTTP 入口](keel-server/src/main/java/com/keel/AgentController.java) · [请求服务](keel-server/src/main/java/com/keel/AgentStreamService.java) | `POST /api/keel/agent/ask` 从凭证解析用户，接收 `agentId`、`question` 和调用方生成的 `requestId`。首轮返回 `conversationId`，续聊时回传。整段输入去除首尾空白后长度上限为 4000 |
+| [执行引擎](keel-server/src/main/java/com/keel/HostedAgentExecutionEngine.java) · [输入预算](keel-server/src/main/java/com/keel/ModelInput.java) | 默认工具步数为 4。推理前按 UTF-8 字节检查消息及工具定义，默认上限 64000 字节，优先移除较早的完整轮次 |
+| [记忆引擎](keel-server/src/main/java/com/keel/memory/DefaultMemoryEngine.java) · [记忆存储](keel-server/src/main/java/com/keel/memory/MemoryStore.java) | 默认预选最近 6 轮、最多 10000 字节的历史，支持事实确认和版本检查 |
+| [运行表](keel-server/src/main/resources/runtime.sql) · [记忆表](keel-server/src/main/resources/memory.sql) · [配置](keel-server/src/main/resources/application.properties) | 基座独立数据源。默认使用本地 H2，可配置 PostgreSQL |
 
 当前同一会话已有运行任务时，新提交返回 409。活动连接、取消和进度快照依赖当前 JVM。多实例下需要明确任务归属、跨实例续传与故障接管，不能仅靠共享数据库实现。
 
