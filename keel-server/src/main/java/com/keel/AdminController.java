@@ -1,6 +1,7 @@
 package com.keel;
 
 import com.keel.memory.MemoryStore;
+import com.keel.memory.MemoryStore.Pending;
 import com.keel.ServerlessRegistryService.RegistryView;
 import com.keel.ServerlessRegistryService.SessionTraceView;
 import jakarta.servlet.http.HttpServletRequest;
@@ -15,17 +16,14 @@ public class AdminController {
     public record PutMemoryBody(String scope, long expected, String key, String value) {}
     public record ConfirmBody(String scope, String conversationId, String requestId) {}
     public record AgentStatusBody(String status) {}
-    public record GovernanceBody(List<String> grantedMcps) {}
-    public record McpStatusBody(boolean enabled) {}
 
     public record FactView(String key, String value) {}
-    public record ProposalView(String conversationId, String requestId, String key, String value, long revision) {}
-    public record MemoryView(String scope, String label, long revision, long applied,
-                             List<FactView> facts, List<ProposalView> pendingProposals) {}
-    public record ScopeView(String scope, String label, long revision, long applied, int factCount, int runCount) {}
+    public record MemoryView(String scope, String label, long revision,
+                             List<FactView> facts, List<Pending> pendingProposals) {}
+    public record ScopeView(String scope, String label, long revision, int factCount, int runCount) {}
     public record RunView(long generation, String scope, String label, String conversationId, String requestId,
-                          String question, String answer, long revision, long applied,
-                          int inputBytes, int dropped, int toolCalls, ProposalView proposal) {}
+                          String question, String answer, long revision,
+                          int inputBytes, int dropped, int toolCalls, Pending proposal) {}
     public record OverviewView(List<ScopeView> scopes, List<RunView> runs) {}
 
     private final ServiceAccess auth;
@@ -72,12 +70,17 @@ public class AdminController {
                                             @RequestParam(defaultValue = "50") int limit,
                                             HttpServletRequest req) {
         auth.requireAdmin(req);
-        Map<String, String> labels = registry.buildScopeLabelMap();
-        List<ScopeView> scopes = memory.listScopes(200).stream()
+        var summaries = memory.listScopes(200);
+        var history = memory.listRuns(scope,limit);
+        var keys = new HashSet<String>();
+        summaries.forEach(row -> keys.add(row.scope()));
+        history.forEach(row -> keys.add(row.scope()));
+        var labels = registry.scopeLabels(keys);
+        List<ScopeView> scopes = summaries.stream()
                 .map(s -> new ScopeView(s.scope(), labels.getOrDefault(s.scope(), s.scope()),
-                        s.revision(), s.applied(), s.factCount(), s.runCount()))
+                        s.revision(), s.factCount(), s.runCount()))
                 .toList();
-        List<RunView> runs = memory.listRuns(scope, limit).stream()
+        List<RunView> runs = history.stream()
                 .map(r -> toRunView(r, labels))
                 .toList();
         return ApiResult.ok(new OverviewView(scopes, runs));
@@ -126,22 +129,6 @@ public class AdminController {
         return ApiResult.ok(registry.setAgentStatus(agentId, body.status(), "admin"));
     }
 
-    @PutMapping("/admin/agents/{agentId}/governance")
-    public ApiResult<RegistryView> updateGovernance(@PathVariable String agentId,
-                                                    @RequestBody GovernanceBody body,
-                                                    HttpServletRequest req) {
-        auth.requireAdmin(req);
-        return ApiResult.ok(registry.updateMcpGrants(agentId, body.grantedMcps(), "admin"));
-    }
-
-    @PatchMapping("/admin/mcps/{mcpCode}/status")
-    public ApiResult<RegistryView> setMcpStatus(@PathVariable String mcpCode,
-                                                @RequestBody McpStatusBody body,
-                                                HttpServletRequest req) {
-        auth.requireAdmin(req);
-        return ApiResult.ok(registry.setMcpEnabled(mcpCode, body.enabled(), "admin"));
-    }
-
     @GetMapping("/admin/sessions/{conversationId}/messages")
     public ApiResult<SessionTraceView> sessionMessages(@PathVariable String conversationId, HttpServletRequest req) {
         auth.requireAdmin(req);
@@ -150,23 +137,20 @@ public class AdminController {
 
     private MemoryView toMemoryView(String scope, MemoryStore.Memory state) {
         var facts = state.facts().entrySet().stream().map(f -> new FactView(f.getKey(), f.getValue())).toList();
-        var pending = memory.listRuns(scope, 20).stream()
-                .filter(r -> r.result().revision() == state.revision() && r.result().proposal() != null)
-                .map(this::proposal).toList();
-        return new MemoryView(scope, registry.buildScopeLabelMap().getOrDefault(scope, scope),
-                state.revision(), state.applied(), facts, pending);
+        var pending = memory.pending(scope,state.revision());
+        return new MemoryView(scope, registry.scopeLabels(Set.of(scope)).getOrDefault(scope, scope),
+                state.revision(), facts, pending);
     }
 
-    private ProposalView proposal(MemoryStore.RunRow row) {
-        var candidate = row.result().proposal();
-        return candidate == null ? null : new ProposalView(row.conversation(), row.requestId(),
-                candidate.key(), candidate.value(), row.result().revision());
+    private Pending proposal(MemoryStore.RunRow row) {
+        var candidate = row.proposal();
+        return candidate == null ? null : new Pending(row.conversation(), row.requestId(),
+                candidate.key(), candidate.value(), row.revision());
     }
 
     private RunView toRunView(MemoryStore.RunRow row, Map<String, String> labels) {
-        var result = row.result();
         return new RunView(row.generation(), row.scope(), labels.getOrDefault(row.scope(), row.scope()),
-                row.conversation(), row.requestId(), row.question(), result.answer(), result.revision(),
-                result.applied(), result.inputBytes(), result.dropped(), result.toolCalls(), proposal(row));
+                row.conversation(), row.requestId(), row.question(), row.answer(), row.revision(),
+                row.inputBytes(), row.dropped(), row.toolCalls(), proposal(row));
     }
 }

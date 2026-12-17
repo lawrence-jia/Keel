@@ -1,7 +1,5 @@
 package com.keel;
 
-import com.keel.runtime.ModelBudget;
-
 import com.keel.GlobalErrors.BizException;
 import com.keel.api.ToolDescriptor;
 import com.keel.api.AgentMessage;

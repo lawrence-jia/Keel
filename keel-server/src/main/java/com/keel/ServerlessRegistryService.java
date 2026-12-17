@@ -2,12 +2,11 @@ package com.keel;
 
 import com.keel.GlobalErrors.BizException;
 import com.keel.api.AgentMessage;
-import com.keel.api.ToolDescriptor;
+import com.keel.ReleaseController.Manifest;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.support.TransactionTemplate;
 
 import java.sql.Timestamp;
 import java.time.Instant;
@@ -15,22 +14,9 @@ import java.util.*;
 
 @Service
 public class ServerlessRegistryService {
-    public record McpSubView(String mcpCode, String reason) {}
-
-    public record AgentRecord(
-            String agentId, String name, String description, String systemPrompt,
-            int maxToolSteps, boolean enableMemoryProposals,
-            List<ToolDescriptor> tools, List<McpSubView> requestedMcps,
-            String status, String departmentId, String releaseId,
-            boolean online, String updatedAt,
-            List<String> grantedMcps
-    ) {}
-
-    public record McpRecord(
-            String mcpCode, String name, String description,
-            List<ToolDescriptor> tools, boolean enabled,
-            String releaseId, boolean online, String updatedAt
-    ) {}
+    public record AgentRecord(String agentId, String name, String description, int maxToolSteps,
+                              String status, String departmentId, String releaseId, boolean online,
+                              String updatedAt, Manifest manifest) {}
 
     public record SessionTraceView(
             String conversationId, String agentId, String userId,
@@ -43,21 +29,17 @@ public class ServerlessRegistryService {
 
     public record RegistryView(
             List<AgentRecord> agents,
-            List<McpRecord> mcpProviders,
             List<SessionTraceView> recentSessions,
             List<AuditLogView> auditLogs
     ) {}
 
     private final JdbcTemplate jdbc;
-    private final TransactionTemplate tx;
     private final ObjectMapper mapper;
     public ServerlessRegistryService(
             JdbcTemplate jdbc,
-            TransactionTemplate tx,
             ObjectMapper mapper
     ) {
         this.jdbc = jdbc;
-        this.tx = tx;
         this.mapper = mapper;
     }
 
@@ -86,24 +68,6 @@ public class ServerlessRegistryService {
                 """, Boolean.class, agent.agentId()))) throw new GlobalErrors.ForbiddenException();
     }
 
-    public boolean isAgentMcpGrantedAndEnabled(String agentId, String mcpCode) {
-        Integer n = jdbc.queryForObject("""
-                SELECT count(*)
-                FROM t_keel_agent_mcp_grant g
-                JOIN t_keel_agent a ON a.agent_id = g.agent_id AND a.status = 'ENABLED'
-                JOIN t_keel_mcp m ON m.mcp_code = g.mcp_code AND m.enabled = 1 AND m.release_id = a.release_id AND m.department_id = a.department_id
-                WHERE g.agent_id = ? AND g.mcp_code = ?
-                """, Integer.class, agentId, mcpCode);
-        return n != null && n > 0;
-    }
-
-    boolean permitsMcpTool(String agentId, String code, String tool) {
-        return isAgentMcpGrantedAndEnabled(agentId, code) && Boolean.TRUE.equals(jdbc.queryForObject("""
-                SELECT EXISTS(SELECT 1 FROM t_keel_mcp m, jsonb_array_elements(m.tools_json::jsonb) t
-                WHERE m.mcp_code=? AND t->>'name'=?)
-                """, Boolean.class, code, tool));
-    }
-
     private List<SessionTraceView> traces(String session) {
         String filter = session == null ? "" : " AND s.conversation_id=?";
         Object[] args = session == null ? new Object[0] : new Object[]{session};
@@ -129,7 +93,7 @@ public class ServerlessRegistryService {
                 rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4), rs.getString(5),
                 rs.getString(6), rs.getTimestamp(7) == null ? null : rs.getTimestamp(7).toInstant().toString()
         ));
-        return new RegistryView(loadAgents(null),loadAllMcpRecords(),traces(null),logs);
+        return new RegistryView(loadAgents(null),traces(null),logs);
     }
 
     public SessionTraceView getSessionTrace(String conversationId) {
@@ -161,64 +125,17 @@ public class ServerlessRegistryService {
         return getAdminRegistryView();
     }
 
-    public RegistryView updateMcpGrants(String agentId, List<String> grantedMcps, String actor) {
-        if (jdbc.queryForList("SELECT 1 FROM t_keel_agent WHERE agent_id=?",agentId).isEmpty())
-            throw new BizException(HttpStatus.NOT_FOUND,"A000404","目标 Agent 不存在");
-        Set<String> prevGrants = new HashSet<>(jdbc.queryForList(
-                "SELECT mcp_code FROM t_keel_agent_mcp_grant WHERE agent_id = ?", String.class, agentId));
-        Set<String> nextGrants = new LinkedHashSet<>(grantedMcps == null ? List.of() : grantedMcps);
-        Set<String> validMcps = new HashSet<>(jdbc.queryForList("""
-                SELECT m.mcp_code FROM t_keel_mcp m JOIN t_keel_agent a
-                ON m.release_id=a.release_id AND m.department_id=a.department_id
-                WHERE a.agent_id=? AND EXISTS (SELECT 1 FROM jsonb_array_elements(a.requested_mcps_json::jsonb) sub
-                WHERE sub->>'mcpCode'=m.mcp_code)
-                """, String.class, agentId));
-        for (String m : nextGrants) {
-            if (!validMcps.contains(m)) throw new BizException("包含未注册的 MCP：" + m);
-        }
-        Timestamp now = Timestamp.from(Instant.now());
-        tx.executeWithoutResult(st -> {
-            jdbc.update("DELETE FROM t_keel_agent_mcp_grant WHERE agent_id = ?", agentId);
-            for (String m : nextGrants) {
-                jdbc.update("INSERT INTO t_keel_agent_mcp_grant(agent_id, mcp_code, granted_by, create_time) VALUES(?, ?, ?, ?)",
-                        agentId, m, actor, now);
-            }
-            for (String revoked : prevGrants) {
-                if (!nextGrants.contains(revoked)) {
-                    recordAudit(actor, "REVOKE_AGENT_MCP", "AGENT_MCP", agentId + ":" + revoked,
-                            "收回 Agent 对 MCP [" + revoked + "] 的订阅权限");
-                }
-            }
-            for (String added : nextGrants) {
-                if (!prevGrants.contains(added)) {
-                    recordAudit(actor, "GRANT_AGENT_MCP", "AGENT_MCP", agentId + ":" + added,
-                            "批准 Agent 订阅 MCP [" + added + "]");
-                }
-            }
-            recordAudit(actor, "UPDATE_AGENT_GOV", "AGENT", agentId,
-                    "mcps=" + nextGrants);
-        });
-        return getAdminRegistryView();
-    }
-
-    public RegistryView setMcpEnabled(String mcpCode, boolean enabled, String actor) {
-        int updated = jdbc.update("UPDATE t_keel_mcp SET enabled = ?, update_time = ? WHERE mcp_code = ?",
-                enabled ? 1 : 0, Timestamp.from(Instant.now()), mcpCode);
-        if (updated == 0) throw new BizException(HttpStatus.NOT_FOUND, "A000404", "目标 MCP 不存在");
-        recordAudit(actor, enabled ? "ENABLE_MCP" : "DISABLE_MCP", "MCP", mcpCode,
-                "切换 MCP 服务状态为 " + (enabled ? "启用" : "停用"));
-        return getAdminRegistryView();
-    }
-
-    public Map<String, String> buildScopeLabelMap() {
-        Map<String, String> labels = new HashMap<>();
+    Map<String,String> scopeLabels(Set<String> scopes) {
+        var labels = new HashMap<String,String>();
         jdbc.query("""
-                SELECT DISTINCT s.user_id,s.agent_id,a.name FROM t_keel_session s
-                JOIN t_keel_agent a ON a.agent_id=s.agent_id
+                SELECT s.scope,r.user_id,a.name FROM unnest(?::text[]) s(scope)
+                JOIN LATERAL (
+                    SELECT user_id,agent_id FROM t_keel_run WHERE scope=s.scope AND status='SUCCESS'
+                    ORDER BY finished_at DESC,id DESC LIMIT 1
+                ) r ON true JOIN t_keel_agent a ON a.agent_id=r.agent_id
                 """, rs -> {
-            String user = rs.getString(1);
-            labels.put(computeScope(user,rs.getString(2)),rs.getString(3)+" · "+user);
-        });
+            labels.put(rs.getString(1),rs.getString(3)+" · "+rs.getString(2));
+        }, (Object)scopes.toArray(String[]::new));
         return labels;
     }
 
@@ -243,57 +160,26 @@ public class ServerlessRegistryService {
     }
 
     private List<AgentRecord> loadAgents(String agentId) {
-        String filter = agentId == null ? "" : " WHERE agent_id = ?";
-        Object[] args = agentId == null ? new Object[0] : new Object[]{agentId};
-        Map<String, List<String>> grantedMap = new HashMap<>();
-        jdbc.query("SELECT agent_id, mcp_code FROM t_keel_agent_mcp_grant" + filter + " ORDER BY mcp_code ASC", rs -> {
-            grantedMap.computeIfAbsent(rs.getString(1), k -> new ArrayList<>()).add(rs.getString(2));
-        }, args);
+        String filter = agentId == null ? "" : " WHERE a.agent_id=?";
         return jdbc.query("""
-                SELECT agent_id, name, description, system_prompt, max_tool_steps, enable_memory_proposals,
-                       tools_json, requested_mcps_json, status, department_id, release_id, update_time
-                FROM t_keel_agent
-                """ + filter + " ORDER BY create_time ASC, agent_id ASC", (rs, i) -> {
-            String id = rs.getString(1);
-            String releaseId = rs.getString(11);
-            boolean online = releaseId != null;
-            return new AgentRecord(
-                    id, rs.getString(2), rs.getString(3), rs.getString(4),
-                    rs.getInt(5), rs.getInt(6) != 0,
-                    readList(rs.getString(7),ToolDescriptor.class), readList(rs.getString(8),McpSubView.class),
-                    rs.getString(9), rs.getString(10), releaseId,
-                    online,
-                    rs.getTimestamp(12) == null ? null : rs.getTimestamp(12).toInstant().toString(),
-                    grantedMap.getOrDefault(id, List.of())
-            );
-        }, args);
+                SELECT a.agent_id,a.name,a.description,a.max_tool_steps,a.status,
+                       a.department_id,a.release_id,a.update_time,r.manifest
+                FROM t_keel_agent a LEFT JOIN t_keel_release r ON r.release_id=a.release_id
+                    AND r.department_id=a.department_id AND r.status='READY'
+                """ + filter + " ORDER BY a.create_time,a.agent_id", (rs,i) -> {
+            var manifest = manifest(rs.getString(9));
+            var id = rs.getString(1);
+            return new AgentRecord(id,rs.getString(2),rs.getString(3),rs.getInt(4),
+                    rs.getString(5),rs.getString(6),rs.getString(7),manifest != null && id.equals(manifest.agentId()),
+                    rs.getTimestamp(8).toInstant().toString(),manifest);
+        }, agentId == null ? new Object[0] : new Object[]{agentId});
     }
 
-    private List<McpRecord> loadAllMcpRecords() {
-        return jdbc.query("""
-                SELECT mcp_code, name, description, tools_json, enabled, release_id, update_time,
-                       EXISTS(SELECT 1 FROM t_keel_agent a WHERE a.release_id=t_keel_mcp.release_id)
-                FROM t_keel_mcp
-                ORDER BY create_time ASC, mcp_code ASC
-                """, (rs, i) -> {
-            String code = rs.getString(1);
-            String releaseId = rs.getString(6);
-            boolean online = releaseId != null && rs.getBoolean(8);
-            return new McpRecord(
-                    code, rs.getString(2), rs.getString(3),
-                    readList(rs.getString(4),ToolDescriptor.class), rs.getInt(5) != 0,
-                    releaseId, online,
-                    rs.getTimestamp(7) == null ? null : rs.getTimestamp(7).toInstant().toString()
-            );
-        });
-    }
-
-    private <T> List<T> readList(String raw, Class<T> type) {
-        if (raw == null || raw.isBlank()) return List.of();
-        try {
-            return mapper.readValue(raw, mapper.getTypeFactory().constructCollectionType(List.class,type));
-        } catch (com.fasterxml.jackson.core.JsonProcessingException ex) {
-            throw new IllegalStateException("无法读取 " + type.getSimpleName(),ex);
+    private Manifest manifest(String raw) {
+        if (raw == null) return null;
+        try { return mapper.readValue(raw, Manifest.class); }
+        catch (com.fasterxml.jackson.core.JsonProcessingException e) {
+            throw new IllegalStateException("发布配置无效",e);
         }
     }
 }

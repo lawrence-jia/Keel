@@ -64,6 +64,7 @@ message HookRequest {
     Call execute_tool = 9;
     Observation after_tool = 10;
     MemoryWrite before_memory_write = 11;
+    // Legacy v1 field for finalizeAnswer. Runs before memory policy and the commit.
     string on_run_finish = 12;
   }
 }

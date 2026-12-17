@@ -2,39 +2,31 @@ package com.keel.api;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
-/**
- * Service Provider Interface (SPI) decoupling Keel's execution loop from concrete Memory & Context Engines.
- */
+/** Internal SPI. A turn carries the exact memory basis it read, including inherited dependencies. */
 public interface MemoryContextEngine {
     record ConversationTurn(String question, String answer) {}
+    record MemoryProposal(String key, String value) {
+        public boolean validFor(String query) {
+            return key != null && !key.isBlank() && key.length() <= 100 && query.contains(key)
+                    && value != null && !value.isBlank() && value.length() <= 500 && query.contains(value);
+        }
+    }
 
-    record ContextSlice(
-            String scope,
-            long revision,
-            long applied,
-            Map<String, String> confirmedFacts,
-            List<ConversationTurn> history,
-            int dropped
-    ) {}
+    record Basis(long revision, Set<Long> dependencies) {
+        public Basis { dependencies = Set.copyOf(dependencies); }
+    }
 
-    record MemoryProposal(String key, String value) {}
+    record ContextSlice(Basis basis, Map<String, String> confirmedFacts,
+                        List<ConversationTurn> history, int dropped) {}
 
-    record TurnRecord(
-            String scope,
-            String conversationId,
-            String requestId,
-            String question,
-            String answer,
-            int inputBytes,
-            int dropped,
-            int toolCalls,
-            MemoryProposal proposal
-    ) {}
+    // Alternate engines receive the turn directly and never need to query Keel's message tables.
+    record TurnRecord(String runId, String scope, String conversationId, String requestId,
+                      String question, String answer, Basis basis, int inputBytes, int dropped,
+                      int toolCalls, MemoryProposal proposal) {}
 
-    ContextSlice load(String scope, String conversationId, int maxBytes, int historyLimit);
-
-    List<ConversationTurn> history(String scope, String conversationId, int limit);
+    ContextSlice load(String scope, String sessionId, int maxBytes, int historyLimit, boolean includeFacts);
 
     void commit(TurnRecord record);
 }

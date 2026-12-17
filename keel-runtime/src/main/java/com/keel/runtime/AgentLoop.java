@@ -12,11 +12,12 @@ import static com.keel.hook.Action.*;
 public final class AgentLoop {
     public record Output(String answer, int bytes, int dropped, int calls, MemoryProposal proposal) {}
     public record Recall(List<AgentMessage> history, Map<String,String> facts, int dropped) {}
+    public record Inference(ModelResult model, int bytes, int dropped) {}
     public record ToolResult(String content, MemoryProposal proposal) {}
     public interface Services {
         HookReply invoke(HookRequest input, int step) throws Exception;
         Recall recall(boolean skipFacts);
-        ModelResult infer(List<AgentMessage> messages, List<ToolDescriptor> tools) throws Exception;
+        Inference infer(List<AgentMessage> messages, List<ToolDescriptor> tools) throws Exception;
         void modelFinished(ModelResult result, boolean custom);
         void authorize(Call call, String originalName) throws Exception;
         ToolResult execute(Call call, int step) throws Exception;
@@ -31,22 +32,20 @@ public final class AgentLoop {
     private final Set<String> hooks;
     private final String query;
     private final boolean memoryEnabled;
-    private final int inputLimit;
     private final RunContext context;
     private final List<AgentMessage> messages = new ArrayList<>();
-    private int step, calls, bytes, dropped, currentBytes;
+    private int step, calls, bytes, dropped;
     private MemoryProposal proposal;
     private final Set<String> toolCallIds = new HashSet<>();
 
     public AgentLoop(Services services, ObjectMapper json, List<ToolDescriptor> tools, Set<String> hooks,
-                     String query, boolean memoryEnabled, int inputLimit, RunContext context) {
+                     String query, boolean memoryEnabled, RunContext context) {
         this.services = services;
         this.json = json;
-        this.tools = tools;
+        this.tools = List.copyOf(tools);
         this.hooks = Set.copyOf(hooks);
         this.query = query;
         this.memoryEnabled = memoryEnabled;
-        this.inputLimit = inputLimit;
         this.context = context;
     }
 
@@ -58,8 +57,7 @@ public final class AgentLoop {
         } catch (Terminate end) {
             answer = end.getMessage();
         }
-        var finish = hook(HookRequest.newBuilder().setOnRunFinish(answer));
-        if (finish.getAction() == MODIFY) answer = finish.getAnswer();
+        answer = finalizeAnswer(answer);
         if (answer.isBlank() || answer.length() > 16000) throw new IllegalArgumentException("最终回答无效");
         var write = MemoryWrite.newBuilder().setQuery(query).setAnswer(answer);
         if (proposal != null) write.setProposal(Proposal.newBuilder().setKey(proposal.key()).setValue(proposal.value()));
@@ -67,12 +65,16 @@ public final class AgentLoop {
         if (policy.getAction() == SKIP) proposal = null;
         if (policy.hasProposal()) {
             var p = policy.getProposal();
-            if (!memoryEnabled || p.getKey().isBlank() || p.getValue().isBlank() || !query.contains(p.getKey())
-                    || !query.contains(p.getValue()) || p.getKey().length() > 100 || p.getValue().length() > 500)
-                throw new IllegalArgumentException("记忆提案无效");
             proposal = new MemoryProposal(p.getKey(), p.getValue());
+            if (!memoryEnabled || !proposal.validFor(query)) throw new IllegalArgumentException("记忆提案无效");
         }
         return new Output(answer, bytes, dropped, calls, proposal);
+    }
+
+    private String finalizeAnswer(String answer) throws Exception {
+        // v1 calls this field onRunFinish. No transaction has committed yet.
+        var reply = hook(HookRequest.newBuilder().setOnRunFinish(answer));
+        return reply.getAction() == MODIFY ? reply.getAnswer() : answer;
     }
 
     private void initialize() throws Exception {
@@ -108,16 +110,22 @@ public final class AgentLoop {
         var prepared = prepare();
         services.contextBuilt(since);
         HookReply before = PASS;
+        int customBytes = 0;
         if (hooks.contains("beforeLLM")) {
             var input = ModelInput.newBuilder().setMessages(Chat.encode(prepared));
             for (var t : tools) input.addTools(Tool.newBuilder().setName(t.name())
                     .setDescription(t.description()).setSchemaJson(t.parametersJsonSchema()));
-            before = hook(HookRequest.newBuilder().setBeforeLlm(input));
+            var modelInput = input.build();
+            customBytes = modelInput.getSerializedSize();
+            before = hook(HookRequest.newBuilder().setBeforeLlm(modelInput));
         }
-        if (before.hasMessages()) prepared = fit(Chat.decode(before.getMessages()));
-        bytes += currentBytes;
+        if (before.hasMessages()) prepared = Chat.decode(before.getMessages());
         context.remainingMs();
-        var result = before.hasModel() ? before.getModel() : services.infer(prepared, tools);
+        var inference = before.hasModel() ? new Inference(before.getModel(),customBytes,0)
+                : services.infer(prepared, tools);
+        bytes += inference.bytes();
+        dropped += inference.dropped();
+        var result = inference.model();
         HookContract.validateModel(result);
         services.modelFinished(result, before.hasModel());
         var after = hook(HookRequest.newBuilder().setAfterLlm(result));
@@ -149,16 +157,9 @@ public final class AgentLoop {
     }
 
     private List<AgentMessage> prepare() throws Exception {
-        if (!hooks.contains("buildContext")) return fit(messages);
+        if (!hooks.contains("buildContext")) return messages;
         var built = hook(HookRequest.newBuilder().setBuildContext(Chat.encode(messages)));
-        return fit(built.hasMessages() ? Chat.decode(built.getMessages()) : messages);
-    }
-
-    private List<AgentMessage> fit(List<AgentMessage> input) throws Exception {
-        var budget = ModelBudget.fit(json, input, tools, inputLimit);
-        currentBytes = budget.bytes();
-        dropped += input.size() - budget.messages().size();
-        return budget.messages();
+        return built.hasMessages() ? Chat.decode(built.getMessages()) : messages;
     }
 
     private HookReply hook(HookRequest.Builder builder) throws Exception {

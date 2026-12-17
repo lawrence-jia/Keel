@@ -1,7 +1,6 @@
 package com.keel;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.keel.ReleaseController.Manifest;
 import com.keel.ServerlessRegistryService.AgentRecord;
 import com.keel.api.*;
 import com.keel.api.MemoryContextEngine.*;
@@ -20,7 +19,7 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 @Service
-record HostedAgentExecutionEngine(ServerlessRegistryService registry, MemoryContextEngine memory,
+record HostedAgentExecutionEngine(MemoryContextEngine memory,
                                   JdbcTemplate db, ObjectMapper mapper, HookFinder finder,
                                   LlmClient model, SandboxProvider sandbox,
                                   @Value("${keel.max-input-bytes}") int inputLimit) {
@@ -30,29 +29,23 @@ record HostedAgentExecutionEngine(ServerlessRegistryService registry, MemoryCont
                                   BooleanSupplier cancelled, Telemetry.Run trace, Consumer<String> progress) throws Exception {
         String question = input.question(), sessionId = input.sessionId();
         String scope = ServerlessRegistryService.computeScope(input.userId(), agent.agentId());
-        var release = db.queryForMap("""
-                SELECT department_id,manifest FROM t_keel_release WHERE release_id=? AND status='READY'
-                """,agent.releaseId());
-        var manifest = mapper.readValue((String)release.get("manifest"), Manifest.class);
-        if (!agent.agentId().equals(manifest.agentId())) throw new GlobalErrors.ForbiddenException();
+        var manifest = agent.manifest();
+        var config = manifest.config();
         var ids = ExecutionContext.newBuilder().setRunId(trace.id).setTraceId(trace.traceId)
                 .setRequestId(input.requestId()).setUserId(input.userId()).setAgentId(agent.agentId())
-                .setDepartmentId((String)release.get("department_id")).setSessionId(sessionId)
+                .setDepartmentId(agent.departmentId()).setSessionId(sessionId)
                 .setReleaseId(agent.releaseId()).setServiceVersion(Objects.toString(manifest.serviceVersion(),"")).build();
 
         var context = new RunContext(ids, deadline, cancelled);
-        var providers = new HashMap<String,String>();
         var tools = new ArrayList<ToolDescriptor>();
-        for (var tool : manifest.tools()) {
-            if (tool.mcpCode() != null && !registry.isAgentMcpGrantedAndEnabled(agent.agentId(), tool.mcpCode())) continue;
-            providers.put(tool.name(),tool.mcpCode());
-            tools.add(tool.descriptor());
-        }
-        if (manifest.config().sandboxShell()) tools.add(SandboxProvider.SHELL);
-        if (agent.enableMemoryProposals()) tools.add(DefaultMemoryEngine.PROPOSE_TOOL_DESCRIPTOR);
+        for (var tool : manifest.tools()) tools.add(tool.descriptor());
+        if (config.sandboxShell()) tools.add(SandboxProvider.SHELL);
+        if (config.enableMemoryProposals()) tools.add(DefaultMemoryEngine.PROPOSE_TOOL_DESCRIPTOR);
 
-        var hooks = finder.find(manifest, context, providers.keySet(), trace);
+        var hooks = finder.find(manifest, context, trace);
         var services = new Services() {
+            private Basis basis;
+
             public HookReply invoke(HookRequest input, int step) throws Exception {
                 return hooks.invoke(context.atStep(step), input, trace);
             }
@@ -61,16 +54,23 @@ record HostedAgentExecutionEngine(ServerlessRegistryService registry, MemoryCont
                 long since = System.nanoTime();
                 progress.accept("understand");
                 var messages = new ArrayList<AgentMessage>();
-                if (agent.systemPrompt() != null && !agent.systemPrompt().isBlank())
-                    messages.add(AgentMessage.system(agent.systemPrompt()));
-                var slice = skipFacts ? null : memory.load(scope, sessionId, 10_000, 6);
-                var history = skipFacts ? memory.history(scope, sessionId, 6) : slice.history();
-                for (var turn : history) {
+                if (config.systemPrompt() != null && !config.systemPrompt().isBlank())
+                    messages.add(AgentMessage.system(config.systemPrompt()));
+                var slice = memory.load(scope, sessionId, 10_000, 6, !skipFacts);
+                basis = slice.basis();
+                for (var turn : slice.history()) {
                     messages.add(AgentMessage.user(turn.question()));
                     messages.add(AgentMessage.assistant(turn.answer()));
                 }
                 trace.timed("HISTORY_LOADED", since);
-                return new Recall(messages, skipFacts ? Map.of() : slice.confirmedFacts(), skipFacts ? 0 : slice.dropped());
+                return new Recall(messages, slice.confirmedFacts(), slice.dropped());
+            }
+
+            TurnRecord turn(Output output) {
+                // A Hook can terminate before recall. No default fact was exposed in that case.
+                if (basis == null) basis = memory.load(scope,sessionId,0,0,false).basis();
+                return new TurnRecord(trace.id,scope,sessionId,input.requestId(),question,output.answer(),
+                        basis,output.bytes(),output.dropped(),output.calls(),output.proposal());
             }
 
             public void contextBuilt(long since) { trace.timed("CONTEXT_BUILT", since); }
@@ -80,18 +80,19 @@ record HostedAgentExecutionEngine(ServerlessRegistryService registry, MemoryCont
                 return trace.step(index);
             }
 
-            public ModelResult infer(List<AgentMessage> input, List<ToolDescriptor> offered) throws Exception {
+            public Inference infer(List<AgentMessage> input, List<ToolDescriptor> offered) throws Exception {
                 if (!model.configured()) throw new GlobalErrors.BizException("默认模型未配置");
+                var budget = ModelBudget.fit(mapper,input,offered,inputLimit);
                 long remaining = context.remainingMs();
                 trace.modelStarted();
                 try {
                     var reply = trace.call("agent.model", () ->
-                            model.complete(input, offered, Duration.ofMillis(Math.min(30_000, remaining))));
+                            model.complete(budget.messages(), offered, Duration.ofMillis(Math.min(30_000, remaining))));
                     var result = ModelResult.newBuilder().setContent(Objects.toString(reply.content(), ""))
                             .setUsage(Usage.newBuilder().setInputTokens(reply.inputTokens()).setOutputTokens(reply.outputTokens()));
                     for (var c : reply.toolCalls()) result.addToolCalls(Call.newBuilder().setId(c.id())
                             .setName(c.name()).setArgumentsJson(c.argumentsJson()));
-                    return result.build();
+                    return new Inference(result.build(),budget.bytes(),input.size()-budget.messages().size());
                 } catch (Exception ex) {
                     trace.event("MODEL_FAILED");
                     throw ex;
@@ -107,8 +108,7 @@ record HostedAgentExecutionEngine(ServerlessRegistryService registry, MemoryCont
                 String name = call.getName();
                 var tool = tools.stream().filter(t -> t.name().equals(name)).findFirst();
                 boolean downgrade = SandboxProvider.SHELL.name().equals(originalName) && !originalName.equals(name);
-                String provider = providers.get(name);
-                if (downgrade || tool.isEmpty() || provider != null && !registry.permitsMcpTool(agent.agentId(), provider, name)) {
+                if (downgrade || tool.isEmpty()) {
                     trace.event("TOOL_DENIED");
                     throw new GlobalErrors.BizException("工具未授权");
                 }
@@ -142,7 +142,7 @@ record HostedAgentExecutionEngine(ServerlessRegistryService registry, MemoryCont
                         result = new ToolResult(isolated(script, context.deadline(), trace), null);
                     } else if (DefaultMemoryEngine.PROPOSE_TOOL_NAME.equals(name)) {
                         var p = mapper.readValue(call.getArgumentsJson(), MemoryProposal.class);
-                        if (p.key().isBlank() || p.value().isBlank() || !question.contains(p.key()) || !question.contains(p.value()))
+                        if (!p.validFor(question))
                             throw new GlobalErrors.BizException("记忆提案需要来自当前问题");
                         result = new ToolResult("记忆提案待确认，尚未写入。", p);
                     } else {
@@ -159,10 +159,9 @@ record HostedAgentExecutionEngine(ServerlessRegistryService registry, MemoryCont
         };
 
         var loop = new AgentLoop(services, mapper, tools, hooks.stages(), question,
-                agent.enableMemoryProposals(), inputLimit, context);
+                config.enableMemoryProposals(), context);
         var output = loop.run(agent.maxToolSteps());
-        var turn = new TurnRecord(scope, sessionId, input.requestId(), question, output.answer(), output.bytes(),
-                output.dropped(), output.calls(), output.proposal());
+        var turn = services.turn(output);
         return new HostedExecutionResult(output.answer(), () -> memory.commit(turn));
     }
 

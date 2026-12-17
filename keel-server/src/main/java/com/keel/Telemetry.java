@@ -147,7 +147,6 @@ final class Telemetry {
         }
 
         void hookFailed(String name, String version, String code, long since) {
-            if (name.equals("beforeLLM")) record("MODEL_FAILED","",name,version,code,elapsed(since),"department",0,0);
             record("HOOK_FAILED", "", name, version, code, elapsed(since), null, 0, 0);
         }
 
@@ -173,7 +172,7 @@ final class Telemetry {
                                          Long duration, String source, long in, long out) {
             if (ended) return;
             if (kind.startsWith("RUN_") || kind.startsWith("MODEL_") || kind.startsWith("TOOL_")
-                    || kind.equals("MEMORY_WRITTEN")) {
+                    || kind.equals("MEMORY_WRITTEN") || kind.equals("HOOK_FAILED")) {
                 enqueue(new Object[]{id,kind,step,tool,elapsed(start),in,out,hook,version,action,duration,source});
             }
             var tags = Attributes.of(AttributeKey.stringKey("kind"),kind);

@@ -14,7 +14,6 @@ import org.springframework.stereotype.Component;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.util.Locale;
-import java.util.Set;
 import java.util.concurrent.TimeoutException;
 
 @Component
@@ -45,7 +44,22 @@ record HookFinder(KeelHooks local, HookProxyFactory proxies, CredentialStore cre
         return credentials.resolve("hooks",alias(dept,m.hookAddress(),m.serviceVersion()));
     }
 
-    HookInvoker find(Manifest m, RunContext run, Set<String> tools, Telemetry.Run trace)
+    void requireLocal(Manifest m) {
+        validate(local.find(m.agentId()),m);
+    }
+
+    private static void validate(KeelHooks.Binding binding, Manifest m) {
+        if (binding == null || m.localHooks() && binding.capabilities().getHooksCount() == 0)
+            throw new BizException("没有匹配的本地实现");
+        var tools = m.toolNames();
+        var caps = binding.capabilities();
+        if (!"v1".equals(caps.getContractVersion()) || !HookContract.NAMES.containsAll(caps.getHooksList())
+                || !caps.getToolsList().containsAll(tools)
+                || !tools.isEmpty() && !caps.getHooksList().contains("executeTool"))
+            throw new BizException("Hook 契约不兼容或缺少所需工具");
+    }
+
+    HookInvoker find(Manifest m, RunContext run, Telemetry.Run trace)
             throws TimeoutException {
         run.remainingMs();
         var ctx = run.ids();
@@ -56,12 +70,7 @@ record HookFinder(KeelHooks local, HookProxyFactory proxies, CredentialStore cre
             var binding = m.localHooks() ? local.find(ctx.getAgentId())
                     : trace.call("agent.hook.describe", () -> proxies.connect(
                             address(m.hookAddress(),env), requireToken(ctx.getDepartmentId(),m), run));
-            if (binding == null) throw new BizException("没有匹配的本地实现");
-            var caps = binding.capabilities();
-            if (!"v1".equals(caps.getContractVersion()) || !HookContract.NAMES.containsAll(caps.getHooksList())
-                    || !caps.getToolsList().containsAll(tools)
-                    || !tools.isEmpty() && !caps.getHooksList().contains("executeTool"))
-                throw new BizException("Hook 契约不兼容或缺少所需工具");
+            validate(binding,m);
             trace.hook(stage,ctx.getServiceVersion(),"OK",start);
             return new HookInvoker(binding);
         } catch (Exception e) {
@@ -75,6 +84,7 @@ record HookFinder(KeelHooks local, HookProxyFactory proxies, CredentialStore cre
                 : e instanceof TimeoutException ? Status.Code.DEADLINE_EXCEEDED.name() : "INVALID_OR_UNAVAILABLE";
         trace.hookFailed(stage,ctx.getServiceVersion(),reason,start);
         if ("DEADLINE_EXCEEDED".equals(reason)) throw new TimeoutException();
-        return new BizException("Hook 执行失败 " + stage + " " + reason);
+        return new BizException(org.springframework.http.HttpStatus.BAD_GATEWAY,"HOOK_FAILED",
+                "Hook 执行失败 " + stage + " " + reason);
     }
 }

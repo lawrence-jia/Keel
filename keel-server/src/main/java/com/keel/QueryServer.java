@@ -63,15 +63,27 @@ final class QueryServer extends KeelGrpc.KeelImplBase implements ServerIntercept
         }
     }
 
+    @Override public void cancel(CancelRequest req, StreamObserver<CancelReply> output) {
+        try {
+            streams.stop(CALLER.get(),req.getRunId());
+            output.onNext(CancelReply.getDefaultInstance());
+            output.onCompleted();
+        } catch (RuntimeException e) {
+            reject(output,e);
+        }
+    }
+
     @Override public void query(QueryRequest req, StreamObserver<QueryEvent> output) {
         var input = new AgentStreamService.AskInput(req.getUserId(), req.getQuery(), req.getAgentId(), REQUEST.get(), req.getSessionId());
         try {
             streams.startAsk(CALLER.get(), input, new AgentStreamService.Events() {
                 boolean closed;
-                public synchronized void send(String type, Object data) {
+                public synchronized void send(String type, Object data, RunResult result) {
                     if (closed) return;
                     try {
-                        output.onNext(QueryEvent.newBuilder().setType(type).setDataJson(json.writeValueAsString(data)).build());
+                        var event = QueryEvent.newBuilder().setType(type).setDataJson(json.writeValueAsString(data));
+                        if (result != null) event.setResult(result);
+                        output.onNext(event.build());
                     } catch (Exception e) {
                         closed = true;
                         output.onError(Status.INTERNAL.asRuntimeException());

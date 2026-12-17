@@ -22,8 +22,11 @@ public final class KeelHooks {
         return new KeelHooks(defaultAgent, List.of(hooks));
     }
 
+    @SuppressWarnings("deprecation")
     KeelHooks(String defaultAgent, List<Hook<?>> beans) {
-        var index = new Index(defaultAgent, beans);
+        var implementations = new ArrayList<>(beans);
+        ServiceLoader.load(OnRunFinishHook.class).forEach(implementations::add);
+        var index = new Index(defaultAgent, implementations);
         if (defaultAgent != null && !defaultAgent.isBlank()) index.agents.put(defaultAgent, new Handlers());
         index.add(OnRunStartHook.class, ON_RUN_START, HookRequest::getOnRunStart);
         index.add(BeforeRecallHook.class, BEFORE_RECALL, HookRequest::getBeforeRecall);
@@ -34,7 +37,7 @@ public final class KeelHooks {
         index.add(BeforeToolHook.class, BEFORE_TOOL, HookRequest::getBeforeTool);
         index.add(ExecuteToolHook.class, EXECUTE_TOOL, HookRequest::getExecuteTool);
         index.add(AfterToolHook.class, AFTER_TOOL, HookRequest::getAfterTool);
-        index.add(OnRunFinishHook.class, ON_RUN_FINISH, HookRequest::getOnRunFinish);
+        index.add(FinalizeAnswerHook.class, ON_RUN_FINISH, HookRequest::getOnRunFinish);
         index.add(BeforeMemoryWriteHook.class, BEFORE_MEMORY_WRITE, HookRequest::getBeforeMemoryWrite);
         var bindings = new HashMap<String,Binding>();
         index.agents.forEach((id, handlers) -> bindings.put(id, handlers.bind()));

@@ -1,4 +1,4 @@
-package com.keel.runtime;
+package com.keel;
 
 import com.keel.api.ToolDescriptor;
 import com.keel.api.AgentMessage;
@@ -9,7 +9,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.IOException;
 import java.util.*;
 
-public record ModelBudget(List<AgentMessage> messages, int bytes) {
+record ModelBudget(List<AgentMessage> messages, int bytes) {
     public static ModelBudget fit(ObjectMapper mapper, List<AgentMessage> messages, List<ToolDescriptor> tools,
                           int limit) throws IOException {
         var input = new ArrayList<>(messages);

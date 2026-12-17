@@ -25,6 +25,41 @@ public final class KeelClient implements AutoCloseable {
         this.owned = owned;
     }
 
+    public String ask(String userId, String agentId, String sessionId, String query) {
+        var result = execute(userId,agentId,sessionId,query);
+        if (result.getStatus() != RunStatus.SUCCESS) throw new RunException(result);
+        return result.getAnswer();
+    }
+
+    public RunResult execute(String userId, String agentId, String sessionId, String query) {
+        return execute(userId,agentId,sessionId,query,UUID.randomUUID().toString());
+    }
+
+    public RunResult execute(String userId, String agentId, String sessionId, String query, String requestId) {
+        var events = query(userId,agentId,sessionId,query,requestId);
+        RunResult result = RunResult.getDefaultInstance();
+        while (events.hasNext()) result = events.next().getResult();
+        return switch (result.getStatus()) {
+            case SUCCESS, FAILED, TIMEOUT, CANCELLED -> result;
+            default -> throw Status.DATA_LOSS.withDescription("缺少 Keel 运行结果").asRuntimeException();
+        };
+    }
+
+    public static final class RunException extends RuntimeException {
+        private final RunResult result;
+
+        private RunException(RunResult result) {
+            super(result.getStatus() + " " + result.getErrorCode() + " " + result.getErrorMessage());
+            this.result = result;
+        }
+
+        public RunResult result() { return result; }
+    }
+
+    public void cancel(String runId) {
+        stub(null).withDeadlineAfter(5,TimeUnit.SECONDS).cancel(CancelRequest.newBuilder().setRunId(runId).build());
+    }
+
     public Iterator<QueryEvent> query(String userId, String agentId, String sessionId, String query) {
         return query(userId, agentId, sessionId, query, UUID.randomUUID().toString());
     }

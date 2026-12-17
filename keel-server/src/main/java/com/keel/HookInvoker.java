@@ -9,6 +9,8 @@ import java.util.concurrent.TimeoutException;
 
 /** One immutable binding per run. Local calls and RPC replies follow the same contract. */
 record HookInvoker(KeelHooks.Binding binding) {
+    private static final int MAX_HOOK_BYTES = 4 * 1024 * 1024;
+
     static HookInvoker empty() {
         return new HookInvoker(new KeelHooks.Binding(Capabilities.getDefaultInstance(),
                 input -> { throw new IllegalStateException("No Hook configured"); }));
@@ -18,12 +20,14 @@ record HookInvoker(KeelHooks.Binding binding) {
 
     HookReply invoke(ExecutionContext context, HookRequest request, Telemetry.Run trace)
             throws TimeoutException {
-        String name = HookContract.name(request);
+        String name = request.hasOnRunFinish() ? "finalizeAnswer" : HookContract.name(request);
         long start = System.nanoTime();
         var input = request.toBuilder().setContext(context).build();
         try {
             return trace.call("agent.hook." + name, () -> {
+                if (input.getSerializedSize() > MAX_HOOK_BYTES) throw new IllegalArgumentException("Hook 输入过大");
                 var reply = binding.invoker().invoke(input);
+                if (reply.getSerializedSize() > MAX_HOOK_BYTES) throw new IllegalArgumentException("Hook 输出过大");
                 HookContract.validate(input, reply);
                 trace.hook(name, context.getServiceVersion(), reply.getAction().name(), start);
                 return reply;

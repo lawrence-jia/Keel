@@ -1,229 +1,194 @@
 package com.keel.memory;
 
-import com.keel.api.MemoryContextEngine.MemoryProposal;
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.keel.GlobalErrors.BizException;
+import com.keel.api.MemoryContextEngine.*;
+import org.springframework.dao.DataAccessException;
 import org.springframework.http.HttpStatus;
-import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.jdbc.core.RowMapper;
 import org.springframework.stereotype.Component;
-import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.util.*;
 
 @Component
 public class MemoryStore {
     public static class Conflict extends BizException {
-        public Conflict() { super(HttpStatus.CONFLICT, "MEMORY_CONFLICT", "记忆版本或请求内容已变化，请刷新后重试"); }
+        public Conflict() { super(HttpStatus.CONFLICT, "MEMORY_CONFLICT", "记忆版本或提案已变化，请刷新后重试"); }
     }
-    public record Result(String answer, long revision, long applied, int inputBytes, int dropped,
-                         int toolCalls, MemoryProposal proposal) {}
-    private record Turn(String conversation, String requestId, String question) {}
-    public record Memory(long revision, long applied, Map<String, String> facts) {}
+
+    public record Memory(long revision, Map<String,String> facts) {}
     public record Change(Long expected, String key, String value) {}
     public record Confirmation(String conversation, String requestId) {}
-    public record ScopeSummaryRow(String scope, long revision, long applied, int factCount, int runCount) {}
-    public record RunRow(long generation, String scope, String conversation, String requestId, String question, Result result) {}
-    public record TurnPair(String question, String answer) {}
-    public record ContextSlice(long revision, long applied, Map<String, String> facts, List<TurnPair> history) {}
+    public record Pending(String conversationId, String requestId, String key, String value, long revision) {}
+    public record ScopeSummaryRow(String scope, long revision, int factCount, int runCount) {}
+    public record RunRow(long generation, String scope, String conversation, String requestId,
+                         String question, String answer, long revision, int inputBytes,
+                         int dropped, int toolCalls, MemoryProposal proposal) {}
+
+    record Fact(String value, long version) {}
+    record Snapshot(long revision, Map<String,Fact> facts) {
+        Memory values() {
+            var values = new TreeMap<String,String>();
+            facts.forEach((key, fact) -> values.put(key, fact.value()));
+            return new Memory(revision, values);
+        }
+    }
+    record History(ConversationTurn pair, long revision, List<Long> dependencies) {}
+    record Context(Snapshot snapshot, List<History> history) {}
 
     private final JdbcTemplate db;
-    private final TransactionTemplate tx;
-    private final MemoryJson json;
+    private final ObjectMapper json;
 
-    public MemoryStore(JdbcTemplate db, TransactionTemplate tx, MemoryJson json) {
+    public MemoryStore(JdbcTemplate db, ObjectMapper json) {
         this.db = db;
-        this.tx = tx;
         this.json = json;
     }
 
     public boolean healthy() {
         try {
-            db.queryForList("select scope from t_keel_memory limit 1");
+            db.queryForList("SELECT scope FROM t_keel_memory LIMIT 1");
             return true;
-        } catch (org.springframework.dao.DataAccessException unavailable) {
+        } catch (DataAccessException unavailable) {
             return false;
         }
     }
 
-    private void ensure(String scope) {
+    private String encode(Object value) {
+        try { return json.writeValueAsString(value); }
+        catch (JsonProcessingException e) { throw new IllegalStateException(e); }
+    }
+
+    private <T> T decode(String text, TypeReference<T> type) {
+        if (text == null) return null;
+        try { return json.readValue(text, type); }
+        catch (JsonProcessingException e) { throw new IllegalStateException(e); }
+    }
+
+    private Snapshot snapshot(String scope) {
         if (scope == null || !scope.matches("[a-zA-Z0-9_-]{1,128}")) throw new IllegalArgumentException("invalid scope");
-        db.update("insert into t_keel_memory(scope) values(?) on conflict do nothing",scope);
+        return db.query("SELECT head, facts FROM t_keel_memory WHERE scope=?",
+                (rs,i) -> new Snapshot(rs.getLong(1), decode(rs.getString(2), new TypeReference<>() {})), scope)
+                .stream().findFirst().orElseGet(() -> new Snapshot(0, Map.of()));
     }
 
-    private long lock(String scope) {
-        return db.queryForObject("select head from t_keel_memory where scope=? for update", Long.class, scope);
-    }
+    public Memory memory(String scope) { return snapshot(scope).values(); }
 
-    public Memory memory(String scope) {
-        ensure(scope);
-        return tx.execute(status -> {
-            lock(scope);
-            return load(scope);
-        });
-    }
-
-    private Memory load(String scope) {
-        var row = db.queryForObject("select head, applied, snapshot from t_keel_memory where scope=?",
-                (rs, i) -> new Memory(rs.getLong(1), rs.getLong(2), facts(rs.getString(3))), scope);
-        db.query("select fact, body from t_keel_memory_change where scope=? and revision>? order by revision",
-                rs -> {
-                    String key = rs.getString(1);
-                    String value = rs.getString(2);
-                    if (value == null) row.facts().remove(key);
-                    else row.facts().put(key, value);
-                }, scope, row.applied());
-        return row;
-    }
-
-    private Map<String, String> facts(String encoded) {
-        var facts = new TreeMap<String, String>();
-        json.read(encoded, com.fasterxml.jackson.databind.JsonNode.class).properties()
-                .forEach(entry -> facts.put(entry.getKey(), entry.getValue().textValue()));
-        return facts;
+    public List<Pending> pending(String scope, long revision) {
+        return db.query("""
+                SELECT r.conversation_id,r.request_id,c.proposal->>'key',c.proposal->>'value'
+                FROM t_keel_context_turn c JOIN t_keel_run r ON c.run_id=r.id
+                WHERE r.scope=? AND r.status='SUCCESS' AND c.revision=? AND c.proposal IS NOT NULL
+                ORDER BY c.generation DESC LIMIT 20
+                """, (rs,i) -> new Pending(rs.getString(1),rs.getString(2),rs.getString(3),rs.getString(4),revision),
+                scope,revision);
     }
 
     public Memory confirm(String scope, Confirmation request) {
-        ensure(scope);
-        return tx.execute(status -> {
-            long revision = lock(scope);
-            var found = db.query("select reply from t_keel_memory_turn where scope=? and conversation=? and request_id=?",
-                    (rs, i) -> json.read(rs.getString(1), Result.class),
-                    scope, request.conversation(), request.requestId());
-            if (found.isEmpty() || found.get(0).revision() != revision) throw new Conflict();
-            var proposal = found.get(0).proposal();
-            if (proposal == null) throw new Conflict();
-            return change(scope, new Change(revision, proposal.key(), proposal.value()));
-        });
+        var change = db.query("""
+                SELECT c.revision, c.proposal->>'key', c.proposal->>'value'
+                FROM t_keel_run r JOIN t_keel_context_turn c ON c.run_id=r.id
+                WHERE r.scope=? AND r.conversation_id=? AND r.request_id=? AND r.status='SUCCESS'
+                  AND c.proposal IS NOT NULL
+                """, (rs,i) -> new Change(rs.getLong(1),rs.getString(2),rs.getString(3)),
+                scope, request.conversation(), request.requestId()).stream().findFirst().orElseThrow(Conflict::new);
+        return change(scope, change);
     }
 
     public Memory change(String scope, Change change) {
         if (change.expected() == null || change.key() == null || change.key().isBlank() || change.key().length() > 100
-                || change.value() != null && (change.value().isBlank() || change.value().length() > 500)) {
-            throw new IllegalArgumentException();
+                || change.value() != null && (change.value().isBlank() || change.value().length() > 500))
+            throw new IllegalArgumentException("invalid fact");
+        var current = snapshot(scope);
+        if (current.revision() != change.expected()) throw new Conflict();
+        var facts = new TreeMap<>(current.facts());
+        long next = current.revision() + 1;
+        var previous = facts.get(change.key());
+        if (change.value() == null) {
+            if (facts.remove(change.key()) == null) throw new Conflict();
+        } else if (previous == null || !previous.value().equals(change.value())) {
+            facts.put(change.key(), new Fact(change.value(), next));
         }
-        ensure(scope);
-        return tx.execute(status -> {
-            long head = lock(scope);
-            if (head != change.expected()) throw new Conflict();
-            if (change.value() == null) {
-                if (!load(scope).facts().containsKey(change.key())) throw new Conflict();
-                // Clear derived replies too. References cannot identify every paraphrase of a deleted fact.
-                db.update("delete from t_keel_memory_turn where scope=?", scope);
-                db.update("update t_keel_memory_change set body=null where scope=? and fact=?", scope, change.key());
-                db.update("update t_keel_memory set snapshot='{}', applied=0 where scope=?", scope);
-            }
-            db.update("insert into t_keel_memory_change(scope,revision,fact,body) values(?,?,?,?)",
-                    scope, head + 1, change.key(), change.value());
-            db.update("update t_keel_memory set head=? where scope=?", head + 1, scope);
-            var memory = load(scope);
-            if (json.write(memory.facts()).getBytes(StandardCharsets.UTF_8).length > 6000) {
-                throw new IllegalArgumentException("memory limit");
-            }
-            return memory;
-        });
+        var result = new Snapshot(next, facts).values();
+        if (encode(result.facts()).getBytes(StandardCharsets.UTF_8).length > 6000)
+            throw new IllegalArgumentException("memory limit");
+
+        // A single conditional write is the linearization point, including concurrent first inserts.
+        int rows = current.revision() == 0
+                ? db.update("INSERT INTO t_keel_memory(scope,head,facts) VALUES(?,?,?::jsonb) ON CONFLICT DO NOTHING",
+                        scope, next, encode(facts))
+                : db.update("UPDATE t_keel_memory SET head=?,facts=?::jsonb WHERE scope=? AND head=?",
+                        next, encode(facts), scope, current.revision());
+        if (rows != 1) throw new Conflict();
+        return result;
     }
 
-    @Scheduled(fixedDelay = 1000)
-    public void compact() {
-        var scopes = db.queryForList("select scope from t_keel_memory where applied<head limit 32", String.class);
-        for (var scope : scopes) {
-            tx.executeWithoutResult(status -> {
-                lock(scope);
-                var memory = load(scope);
-                db.update("update t_keel_memory set applied=?, snapshot=? where scope=?",
-                        memory.revision(), json.write(memory.facts()), scope);
-            });
-        }
+    // Both reads share one MVCC snapshot. Release the connection before invoking any Hook or model.
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public Context loadContext(String scope, String session, int limit) {
+        var snapshot = snapshot(scope);
+        if (limit == 0) return new Context(snapshot,List.of());
+        var history = db.query("""
+                SELECT q.content, a.content, c.revision, c.dependencies
+                FROM (
+                    SELECT id,user_message_id,assistant_message_id,finished_at FROM t_keel_run
+                    WHERE conversation_id=? AND scope=? AND status='SUCCESS'
+                    ORDER BY finished_at DESC,id DESC LIMIT ?
+                ) r
+                JOIN t_keel_context_turn c ON c.run_id=r.id
+                JOIN t_keel_message q ON q.id=r.user_message_id
+                JOIN t_keel_message a ON a.id=r.assistant_message_id
+                ORDER BY r.finished_at DESC,r.id DESC
+                """, (rs,i) -> new History(new ConversationTurn(rs.getString(1),rs.getString(2)),
+                        rs.getLong(3), Arrays.asList((Long[])rs.getArray(4).getArray())),
+                session, scope, Math.min(20,limit));
+        return new Context(snapshot,history);
+    }
+
+    void recordTurn(TurnRecord turn, Set<Long> dependencies) {
+        db.update("""
+                INSERT INTO t_keel_context_turn(run_id,revision,dependencies,input_bytes,dropped,tool_calls,proposal)
+                VALUES(?,?,?,?,?,?,?::jsonb)
+                """, turn.runId(), turn.basis().revision(), dependencies.toArray(Long[]::new),
+                turn.inputBytes(),turn.dropped(),turn.toolCalls(),turn.proposal() == null ? null : encode(turn.proposal()));
     }
 
     public List<ScopeSummaryRow> listScopes(int limit) {
-        int clamped = limit <= 0 ? 50 : Math.min(limit, 200);
-        var scopes = db.queryForList("select scope from t_keel_memory order by scope asc limit ?", String.class, clamped);
-        var rows = new ArrayList<ScopeSummaryRow>(scopes.size());
-        for (var scope : scopes) {
-            Memory mem = load(scope);
-            Integer runs = db.queryForObject("select count(*) from t_keel_memory_turn where scope=?", Integer.class, scope);
-            rows.add(new ScopeSummaryRow(scope, mem.revision(), mem.applied(), mem.facts().size(), runs == null ? 0 : runs));
-        }
-        return rows;
+        int size = Math.max(1,Math.min(limit,200));
+        return db.query("""
+                WITH scopes AS (
+                    (SELECT scope FROM t_keel_memory ORDER BY scope LIMIT ?)
+                    UNION
+                    (SELECT DISTINCT scope FROM t_keel_run WHERE status='SUCCESS' ORDER BY scope LIMIT ?)
+                    ORDER BY scope LIMIT ?
+                )
+                SELECT s.scope, coalesce(head,0), (SELECT count(*) FROM jsonb_object_keys(facts)),
+                       (SELECT count(*) FROM t_keel_run r WHERE r.scope=s.scope AND r.status='SUCCESS')
+                FROM scopes s LEFT JOIN t_keel_memory USING(scope) ORDER BY s.scope
+                """, (rs,i) -> new ScopeSummaryRow(rs.getString(1),rs.getLong(2),rs.getInt(3),rs.getInt(4)),
+                size,size,size);
     }
 
     public List<RunRow> listRuns(String scope, int limit) {
-        int clamped = limit <= 0 ? 50 : Math.min(limit, 200);
-        RowMapper<RunRow> mapper = (rs, i) -> new RunRow(
-                rs.getLong(1), rs.getString(2), rs.getString(3), rs.getString(4), rs.getString(5),
-                json.read(rs.getString(6), Result.class));
-        if (scope == null || scope.isBlank()) {
-            return db.query(
-                    "select generation, scope, conversation, request_id, question, reply from t_keel_memory_turn order by generation desc limit ?",
-                    mapper, clamped);
-        }
-        return db.query(
-                "select generation, scope, conversation, request_id, question, reply from t_keel_memory_turn where scope=? order by generation desc limit ?",
-                mapper, scope, clamped);
-    }
-
-    public ContextSlice loadContext(String scope, String conversation, int limit) {
-        ensure(scope);
-        int clamped = limit <= 0 ? 6 : Math.min(limit, 20);
-        return tx.execute(status -> {
-            lock(scope);
-            Memory mem = load(scope);
-            var history = history(scope, conversation, clamped);
-            return new ContextSlice(mem.revision(), mem.applied(), mem.facts(), history);
-        });
-    }
-
-    List<TurnPair> history(String scope, String conversation, int limit) {
-        return (conversation == null || conversation.isBlank())
-                    ? List.of()
-                    : db.query("select question, reply from t_keel_memory_turn where scope=? and conversation=? order by generation desc limit ?",
-                    (rs, i) -> new TurnPair(rs.getString(1), json.read(rs.getString(2), Result.class).answer()),
-                    scope, conversation, limit);
-    }
-
-    public Result recordTurn(String scope, String conversation, String requestId, String question,
-                                     String answer, int inputBytes, int dropped, int toolCalls, MemoryProposal rawProposal) {
-        Turn turn = new Turn(conversation, requestId, question);
-        if (answer == null || answer.isBlank() || answer.length() > 16000) {
-            throw new IllegalArgumentException("invalid answer");
-        }
-        MemoryProposal cleanProposal = (rawProposal != null
-                && rawProposal.key() != null && !rawProposal.key().isBlank() && rawProposal.key().length() <= 100
-                && rawProposal.value() != null && !rawProposal.value().isBlank() && rawProposal.value().length() <= 500
-                && question.contains(rawProposal.key()) && question.contains(rawProposal.value()))
-                ? rawProposal : null;
-        ensure(scope);
-        return tx.execute(status -> {
-            long head = lock(scope);
-            String fp = fingerprint(turn);
-            var old = db.query("select fingerprint, reply from t_keel_memory_turn where scope=? and conversation=? and request_id=?",
-                    (rs, i) -> {
-                        if (!fp.equals(rs.getString(1))) throw new Conflict();
-                        return json.read(rs.getString(2), Result.class);
-                    }, scope, conversation, requestId);
-            if (!old.isEmpty()) return old.get(0);
-            Memory mem = load(scope);
-            Result result = new Result(answer, head, mem.applied(),
-                    Math.max(0, inputBytes), Math.max(0, dropped), Math.max(0, toolCalls), cleanProposal);
-            db.update("""
-                    insert into t_keel_memory_turn(scope, conversation, request_id, fingerprint, question, reply)
-                    values(?, ?, ?, ?, ?, ?)
-                    """, scope, conversation, requestId, fp, question, json.write(result));
-            return result;
-        });
-    }
-
-    private String fingerprint(Turn turn) {
-        try {
-            var digest = MessageDigest.getInstance("SHA-256");
-            return HexFormat.of().formatHex(digest.digest(json.write(turn).getBytes(StandardCharsets.UTF_8)));
-        } catch (NoSuchAlgorithmException impossible) {
-            throw new AssertionError(impossible);
-        }
+        boolean all = scope == null || scope.isBlank();
+        int size = Math.max(1, Math.min(limit,200));
+        return db.query("""
+                SELECT c.generation, r.scope, r.conversation_id, r.request_id, q.content, a.content,
+                       c.revision, c.input_bytes, c.dropped, c.tool_calls,
+                       CASE WHEN c.revision=coalesce(m.head,0) THEN c.proposal END
+                FROM t_keel_context_turn c JOIN t_keel_run r ON r.id=c.run_id
+                JOIN t_keel_message q ON q.id=r.user_message_id
+                JOIN t_keel_message a ON a.id=r.assistant_message_id
+                LEFT JOIN t_keel_memory m ON m.scope=r.scope
+                WHERE r.status='SUCCESS'
+                """ + (all ? "" : " AND r.scope=?") + " ORDER BY c.generation DESC LIMIT ?",
+                (rs,i) -> new RunRow(rs.getLong(1),rs.getString(2),rs.getString(3),rs.getString(4),
+                        rs.getString(5),rs.getString(6),rs.getLong(7),rs.getInt(8),rs.getInt(9),
+                        rs.getInt(10),decode(rs.getString(11),new TypeReference<>() {})),
+                all ? new Object[]{size} : new Object[]{scope,size});
     }
 }

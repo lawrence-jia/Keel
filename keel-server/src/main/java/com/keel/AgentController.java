@@ -34,7 +34,7 @@ public record AgentController(ServiceAccess auth, AgentStreamService streams) {
 
     private static final class HttpStream implements AgentStreamService.Events {
         final SseEmitter emitter = new SseEmitter(55_000L);
-        public void send(String type, Object data) {
+        public void send(String type, Object data, com.keel.protocol.RunResult result) {
             try { emitter.send(SseEmitter.event().name(type).data(data)); }
             catch (java.io.IOException | IllegalStateException ignored) {}
         }

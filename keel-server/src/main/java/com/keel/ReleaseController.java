@@ -4,7 +4,6 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.keel.api.ToolDescriptor;
 import com.keel.memory.DefaultMemoryEngine;
-import com.keel.ServerlessRegistryService.McpSubView;
 import com.keel.ServiceAccess.Caller;
 import com.keel.GlobalErrors.*;
 import jakarta.servlet.http.HttpServletRequest;
@@ -21,7 +20,12 @@ public class ReleaseController {
     public record Create(String departmentId, String name, String description) {}
     public record Created(String agentId, String status) {}
     public record Config(String systemPrompt, String model, boolean enableMemoryProposals, boolean sandboxShell) {}
-    public record Tool(String name, String description, JsonNode inputSchema, String mcpCode) {
+    public record Tool(String name, String description, JsonNode inputSchema) {
+        @com.fasterxml.jackson.annotation.JsonAnySetter
+        void unknown(String name, Object value) {
+            if (value != null) throw new IllegalArgumentException("不支持的工具字段");
+        }
+
         ToolDescriptor descriptor() { return new ToolDescriptor(name, description, inputSchema.toString()); }
     }
     public record Manifest(String environment, String agentId, Config config, boolean localHooks,
@@ -36,6 +40,10 @@ public class ReleaseController {
             if (value != null) throw new IllegalArgumentException("不支持的发布字段");
         }
 
+        Set<String> toolNames() {
+            return tools.stream().map(Tool::name).collect(java.util.stream.Collectors.toUnmodifiableSet());
+        }
+
         void validate(String env) {
             if (config.model != null && !"default".equals(config.model)) throw new BizException("未知默认模型");
             if (hookAddress != null) {
@@ -46,8 +54,8 @@ public class ReleaseController {
             }
             var names = new HashSet<>(Set.of(DefaultMemoryEngine.PROPOSE_TOOL_NAME, SandboxProvider.SHELL.name()));
             for (var tool : tools) {
-                if (!valid(tool.name) || !names.add(tool.name) || tool.description == null || tool.description.isBlank()
-                        || tool.mcpCode != null && !valid(tool.mcpCode)) throw new BizException("工具名称、描述或 MCP 无效");
+                if (!valid(tool.name) || !names.add(tool.name) || tool.description == null || tool.description.isBlank())
+                    throw new BizException("工具名称或描述无效");
                 ToolSchema.check(tool.inputSchema);
             }
         }
@@ -143,18 +151,19 @@ public class ReleaseController {
         if (rows.isEmpty() || rows.get(0) == null) throw new ForbiddenException();
         String dept = rows.get(0);
         caller.requirePublish(dept);
-        if (m.config.sandboxShell && !caller.admin()) throw new ForbiddenException();
+        if ((m.config.sandboxShell || m.localHooks) && !caller.admin()) throw new ForbiddenException();
         m.validate(env);
         String release = "rel_" + UUID.randomUUID().toString().replace("-", "");
         String manifest = encode(m);
         try {
             if (!m.localHooks && m.hookAddress == null && !model.configured())
                 throw new BizException("默认模型未配置");
+            if (m.localHooks) finder.requireLocal(m);
             if (m.hookAddress != null) finder.requireToken(dept,m);
             tx.executeWithoutResult(st -> {
                 db.queryForObject("SELECT agent_id FROM t_keel_agent WHERE agent_id=? FOR UPDATE",String.class,m.agentId);
                 saveRelease(release,dept,manifest,"READY",null);
-                bind(release,dept,m);
+                db.update("UPDATE t_keel_agent SET release_id=?,update_time=now() WHERE agent_id=?",release,m.agentId);
                 registry.recordAudit(caller.actor(),"ACTIVATE","RELEASE",release,m.agentId);
             });
         } catch (BizException | IllegalArgumentException ex) {
@@ -195,32 +204,6 @@ public class ReleaseController {
     private String encode(Object value) {
         try { return json.writeValueAsString(value); }
         catch (Exception e) { throw new IllegalStateException(e); }
-    }
-
-    private void bind(String release, String dept, Manifest m) {
-        var direct = new ArrayList<ToolDescriptor>();
-        Map<String,List<ToolDescriptor>> providers = new LinkedHashMap<>();
-        for (var tool : m.tools) {
-            if (tool.mcpCode == null) direct.add(tool.descriptor());
-            else providers.computeIfAbsent(tool.mcpCode, key -> new ArrayList<>()).add(tool.descriptor());
-        }
-        if (m.config.sandboxShell) direct.add(SandboxProvider.SHELL);
-        providers.forEach((code, tools) -> {
-            int count = db.update("""
-                    INSERT INTO t_keel_mcp(mcp_code,name,department_id,release_id,tools_json) VALUES(?,?,?,?,?)
-                    ON CONFLICT(mcp_code) DO UPDATE SET release_id=excluded.release_id,
-                    tools_json=excluded.tools_json,update_time=now()
-                    WHERE t_keel_mcp.department_id=excluded.department_id AND NOT EXISTS
-                    (SELECT 1 FROM t_keel_agent a WHERE a.release_id=t_keel_mcp.release_id AND a.agent_id<>?)
-                    """, code, code, dept, release, encode(tools), m.agentId);
-            if (count != 1) throw new IllegalArgumentException("MCP 标识已被占用");
-        });
-        var subs = providers.keySet().stream().map(code -> new McpSubView(code, m.localHooks ? "local" : "remote")).toList();
-        db.update("""
-                UPDATE t_keel_agent SET release_id=?,system_prompt=?,enable_memory_proposals=?,
-                tools_json=?,requested_mcps_json=?,update_time=now() WHERE agent_id=?
-                """, release,m.config.systemPrompt,m.config.enableMemoryProposals ? 1 : 0,
-                encode(direct),encode(subs),m.agentId);
     }
 
     @GetMapping("/releases/{id}")

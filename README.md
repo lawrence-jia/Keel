@@ -13,28 +13,36 @@ Keel 是企业内部共享的 Agent 运行基座。业务后端完成用户认�
 3. 按需**实现 Hook**。只用默认能力时跳过此步。同 JVM 时在应用内关联 Agent 与实现，跨 JVM 时由 SDK 暴露 gRPC 服务。
 4. 调用 `POST /api/keel/releases` **发布 Agent**，提交 `agentId`、版本、模型配置和允许使用的工具。跨 JVM 时将 `agentId` 绑定到稳定的服务逻辑地址 `hookAddress`。取得 `releaseId`，状态为 `READY` 且版本已生效后即可调用。注册和发布均不提交 Hook 清单。发布记录保存调用目标和策略，具体实现留到运行时发现。
 5. 业务后端从企业登录态取得 `userId`，在首轮问答前调用 `CreateSession(userId, agentId)` **创建会话**，后续各轮复用返回的 `sessionId`。创建会话不启动循环。
-6. 业务后端调用 `Query` **发起问答**，消费返回的事件流。每个新问题创建独立的 Run，同一会话按轮次串行执行。
+6. 业务后端调用 SDK 的 `ask` **发起问答**，也可以用 `execute` 读取运行结果，或用 `query` 消费过程事件。每个新问题创建独立的 Run，同一会话按轮次串行执行。
 
 发布体按部署方式三选一。远程模式请先[配置回调](#远程服务配置)。`READY` 表示配置生效，远端能力在执行时检查。
 
 | 模式 | 最小发布体 |
 |---|---|
 | 默认 | `{"agentId":"agt_demo","config":{"model":"default"}}` |
-| 同 JVM | `{"agentId":"agt_demo","localHooks":true}` |
+| 同 JVM（仅管理员） | `{"agentId":"agt_demo","localHooks":true}` |
 | 跨 JVM | `{"agentId":"agt_demo","hookAddress":"finance-hooks.finance.svc:9443","serviceVersion":"1"}` |
 
 ```java
 // 开发环境示例，client 由应用创建一次并在关闭时释放。
 var client = KeelClient.local(9095, serviceToken);
 String sessionId = client.createSession(userId, agentId);
-client.query(userId, agentId, sessionId, "帮我查一下报销进度")
-      .forEachRemaining(e -> System.out.println(e.getDataJson()));
-// 第一轮已结束，用户补充单号后开启新的 Run。
-client.query(userId, agentId, sessionId, "单号是 E1024")
-      .forEachRemaining(e -> System.out.println(e.getDataJson()));
+String answer = client.ask(userId, agentId, sessionId, "帮我查一下报销进度");
+// 用户补充单号，沿用会话，发起新一轮。
+var result = client.execute(userId, agentId, sessionId, "单号是 E1024");
+System.out.println(result.getStatus() + " " + result.getTraceId());
 ```
 
-[Query 协议](keel-client/src/main/proto/keel.proto)只有上述四个业务字段。SDK 通过 RPC 元数据传递服务凭证和 `requestId`。四参数调用会生成新的 `requestId`。需要重试时，从首次调用起使用 `query(userId, agentId, sessionId, query, requestId)`，同一次提交复用该值。
+[Query 协议](keel-client/src/main/proto/keel.proto)只有上述四个业务字段。SDK 通过 RPC 元数据传递服务凭证和 `requestId`，四参数调用自动生成新的请求 ID。
+
+| SDK 方法 | 返回与失败语义 |
+|---|---|
+| `ask(...)` | 成功返回回答，其他终态抛出 `KeelClient.RunException`，用 `result()` 读取详情 |
+| `execute(...)` | 返回 `RunResult`，包含 `runId`、`traceId`、状态、回答、错误码与错误信息 |
+| `query(...)` | 按需读取事件。首个 `meta` 的 `getResult().getRunId()` 可用于取消，终止事件提供完整结果 |
+| `cancel(runId)` | 通过 gRPC 显式取消本部门的运行。重复取消不会改变已有终态，断开连接不会自动取消 |
+
+服务鉴权、请求拒绝和网络错误由 gRPC 返回 `StatusRuntimeException`。需要重试时，从首次调用起使用 `execute(..., requestId)` 或 `query(..., requestId)`。同一次提交复用该值，仍在运行时返回冲突，已结束时重放原结果和追踪 ID。Hook 看到原始 `requestId`。
 
 ## Hook 的发现与调用
 
@@ -72,7 +80,7 @@ flowchart TD
 2. SDK 按 `agentId` 和 Hook 类型**建立本地索引**。同一 Agent 的同一节点有多个实现时，启动即报告冲突。`executeTool` 还按工具名区分实现。不同 Agent 的同名 Hook 互不影响。
 3. `HookFinder` 从索引取出当前 Agent 的实现。`HookInvoker` 在工作线程中**直接调用**该对象，传入本轮 `ExecutionContext` 和阶段输入。循环内无需扫描、反射查找或 RPC。共享 Bean 不保存本轮消息等可变状态。
 
-本地实现随 Keel 应用一起部署，共用堆内存和工作线程，适用于可信的内部实现。需要独立发布或进程隔离时使用跨 JVM 模式。由 Spring 扫描或显式导入实现类，配置 `keel.hooks.agent-id` 指定默认 Agent。一个应用提供多个 Agent 时，在各自的 Hook 上覆写 `agentId()`。以下示例使用业务方已有的 `FinanceModel`，同一实现也可放到独立的业务进程中。
+本地实现随 Keel 应用一起部署，共用堆内存和工作线程。仅管理员可发布 `localHooks`，发布时须找到该 Agent 的本地实现，并校验声明的工具。校验失败不会切换当前版本。需要独立发布或进程隔离时使用跨 JVM 模式。由 Spring 扫描或显式导入实现类，配置 `keel.hooks.agent-id` 指定默认 Agent。一个应用提供多个 Agent 时，在各自的 Hook 上覆写 `agentId()`。以下示例使用业务方已有的 `FinanceModel`，同一实现也可放到独立的业务进程中。
 
 ```java
 @Component
@@ -127,16 +135,19 @@ keel.hooks.key=/etc/keel/key.pem
 | 记忆召回 | `beforeRecall` / `afterRecall` | 提供长期记忆或过滤召回结果，保留会话历史 |
 | 每步准备 | `buildContext` | 整理消息、应用 Skill |
 | 模型调用 | `beforeLLM` / `afterLLM` | 调整输入、提供自有模型结果或修改输出 |
-| 工具调用 | `beforeTool` / `executeTool` / `afterTool` | 调整请求、执行部门工具或 MCP、整理结果 |
-| 收尾 | `onRunFinish` / `beforeMemoryWrite` | 整理最终回答，提交或丢弃长期记忆提案 |
+| 工具调用 | `beforeTool` / `executeTool` / `afterTool` | 调整请求、执行部门工具、整理结果 |
+| 提交前 | `finalizeAnswer` / `beforeMemoryWrite` | 整理最终回答，调整或丢弃长期记忆提案 |
 
 `CONTINUE` 沿用当前输入，`MODIFY` 替换阶段数据，`SKIP` 按契约提供替代结果或跳过写入提案。开始、召回、上下文和模型阶段还可返回 `TERMINATE` 与回答，提前进入收尾。动作和返回值必须匹配当前阶段。
 
-- **调用模型时**，`beforeLLM` 返回 `SKIP + ModelResult` 时跳过当步默认模型。自有模型和默认模型的输出都经过 `afterLLM` 和校验。没有工具请求时，循环进入收尾。
+- **调用模型时**，`beforeLLM` 返回 `SKIP + ModelResult` 时跳过当步默认模型。自有模型和默认模型的输出都经过 `afterLLM` 和校验。没有工具请求时，循环进入收尾。默认模型适配器只在实际调用前按 `KEEL_MAX_INPUT_BYTES`（默认 64,000）裁剪完整历史轮次。自有模型使用通用消息与工具定义，同 JVM 和跨 JVM 的单次 Hook 输入、输出各限 4 MiB。
 - **执行工具前**，Keel 校验工具范围和参数。`beforeTool` 改写请求后保留调用 ID 并重新校验，不能降低隔离要求。同一 Run 内拒绝重复的工具调用 ID。基座分发默认工具，部门工具必须由 `executeTool` 返回 `SKIP + toolResult`。`afterTool` 处理后的结果按调用 ID 追加到消息，下一步从 `buildContext` 开始。
 - **需要用户补充信息时**，把追问作为正常回答写入会话，本轮以 `SUCCESS` 结束。业务端处理输入或人工审批，再用原 `sessionId` 发起新 Query。Keel 不保留待恢复的执行位置。
+- **提交前**，`FinalizeAnswerHook` 可以修改回答，随后执行 `beforeMemoryWrite`。v1 协议保留原字段 `onRunFinish` 以兼容已有 SDK。只有事务提交后才返回 `SUCCESS`，收尾 Hook 不能作为成功通知。
 
-发布部门工具时在 `tools` 中声明 `name`、`description`、`inputSchema`，实现 [ExecuteToolHook](keel-client/src/main/java/com/keel/client/ExecuteToolHook.java) 的 `name()` 和 `execute(...)`。带 `mcpCode` 的工具还需管理员通过 `PUT /api/keel/admin/agents/{agentId}/governance` 设置 `grantedMcps`。只有管理员可发布启用 `config.sandboxShell` 的版本。
+发布部门工具时在 `tools` 中声明 `name`、`description`、`inputSchema`，实现 [ExecuteToolHook](keel-client/src/main/java/com/keel/client/ExecuteToolHook.java) 的 `name()` 和 `execute(...)`。工具名限定在本 Agent 的发布版本内，部门可自行对接 MCP、HTTP 或其他协议。只有管理员可发布启用 `config.sandboxShell` 的版本。
+
+每次受理请求时一次读取 `releaseId` 和对应清单。系统提示、服务绑定、记忆提案开关、工具与参数约束在本轮固定。发布或回滚只影响新请求。基座仍在工具分发和提交前检查 Agent 是否已被停用或下架。
 
 ## 运行边界
 
@@ -151,6 +162,25 @@ keel.hooks.key=/etc/keel/key.pem
 | 短期上下文与消息 | `agentId + userId + sessionId`，只读取完整组合对应的会话 |
 | 运行记录与关键事件 | `runId` 定位一次执行，`traceId` 关联跨服务链路 |
 
+### 记忆和上下文
+
+默认实现只依赖 PostgreSQL。[消息和运行表](keel-server/src/main/resources/runtime.sql) 保存原始问答，[记忆表](keel-server/src/main/resources/memory.sql) 决定下一轮可以使用哪些信息。业务请求无需传记忆版本或历史消息。
+
+| 层次 | 存储与读写规则 |
+|---|---|
+| 原始对话 | `t_keel_message` 保存正文，`t_keel_run` 关联问答、会话和运行状态。只从成功的 Run 构建上下文 |
+| 短期上下文 | `t_keel_context_turn` 按 `run_id` 关联消息，记录召回版本、依赖版本号、统计与可选提案。读取本会话最近 6 个成功轮次，过滤无效依赖，按 10,000 字节预算选择完整问答，再恢复时间顺序 |
+| 长期记忆 | `t_keel_memory` 按 `agentId + userId` 的摘要定位，每个范围一行。保存单调递增的 `head` 和 JSONB 快照，每个键带独立版本。键值序列化后总计最多 6,000 字节 |
+
+1. **召回**在一个只读 `REPEATABLE READ` 事务里读取记忆快照和会话历史。空范围视为版本 0，读取不建行、不加行锁。事务在调用后续 Hook 和模型前结束。不同会话可并行，同一会话仍只允许一个在途 Run。
+2. **提交**把本轮接触过的默认事实版本、选中历史所继承的版本一起记下。即使业务方用 `beforeRecall` 跳过默认事实，仍保留所选历史的依赖。写入与回答、运行成功状态同事务完成，普通问答不会更新长期记忆行。
+3. **编辑**只在显式修改或确认提案时发生。首次写入依靠唯一键防止并发覆盖，后续用 `WHERE head = expected` 做乐观并发控制。过期操作返回 `409 MEMORY_CONFLICT`。提案不自动成为长期事实，提案及引用它的轮次只在原版本有效。
+4. **失效**发生在下次召回时。新增事实不影响已有事实的版本。改写或删除某个键后，依赖旧版本的问答不再进入模型。删除最后一个键仍保留版本号，重建同名同值也不会让旧依赖复活。
+
+例如，会话 A 先讨论出差，之后用户新增“币种为港元”，会话 B 读取它并生成报价。删除币种后，A 先前的出差对话仍可召回，B 的报价只保留在消息记录里。即使 B 在删除后才提交，也会携带它读取的旧版本。
+
+**边界**按已暴露给本轮的事实保守判定，无法判断模型是否真的引用了某个值。因此同时接触多项事实的回答可能整轮失效。删除长期记忆不会抹除原始对话、撤回在途回答，也不会过滤业务方重新提供的文本。
+
 ### 执行与回收
 
 会话不绑定基座实例、线程或容器。普通问答和远程 Hook 由预热线程池承接。隔离脚本按需申请沙箱，用后释放，沙箱不可用时禁止降级到宿主机。
@@ -159,18 +189,22 @@ keel.hooks.key=/etc/keel/key.pem
 - **提交**时，回答、默认记忆和成功状态共用一个 PostgreSQL 事务。写完数据后再检查 Run 状态与截止时间，若本轮已取消或超时，事务回滚。
 - **取消**会向工作线程、在途 RPC 和沙箱传播。会话可继续发起新一轮。远端工具有独立的事务，已发出的操作仍可能完成。需要原子性的多步写入由业务方封装为一个工具，并负责幂等或补偿。
 
-每个 Run 从 `RUNNING` 进入 `SUCCESS`、`FAILED`、`CANCELLED` 或 `TIMEOUT` 之一。进程异常退出后，任意实例可在截止时间到期时回收遗留 Run。通过 `POST /api/keel/agent/stop?taskId=...` 取消运行，跨实例取消由执行方定期检查数据库状态。允许丢失未提交的中间结果，不重放中断的循环。
+每个 Run 从 `RUNNING` 进入 `SUCCESS`、`FAILED`、`CANCELLED` 或 `TIMEOUT` 之一。进程异常退出后，任意实例可在截止时间到期时回收遗留 Run。通过 SDK 的 `cancel(runId)` 或兼容的 `POST /api/keel/agent/stop?taskId=...` 取消运行，跨实例取消由执行方定期检查数据库状态。允许丢失未提交的中间结果，不重放中断的循环。
 
 ### 链路监督
 
-- **运行事件**只在 Run 开始与结束、模型、工具和记忆提交等关键节点异步写入摘要。队列满或写入失败时允许丢失事件，不影响会话提交。事件不包含正文、工具参数或凭证。
+- **运行事件**只在 Run 开始与结束、模型、工具、记忆提交和 Hook 失败时异步写入摘要。`beforeLLM` 抛错记录为 `HOOK_FAILED`，不会据此推断模型调用失败。队列满或写入失败时允许丢失事件，不影响会话提交。事件不包含正文、工具参数或凭证。
 - **OpenTelemetry** 为 Run、推理步骤、默认模型、工具和 Hook 调用创建 Span。远程回调通过 gRPC 元数据传递 W3C Trace Context，SDK 在执行 Hook 期间恢复追踪上下文。业务自有模型的耗时计入 `beforeLLM`。
 - **会话记录**来自已提交的问答。管理端注册概览只返回会话摘要，`GET /api/keel/admin/sessions/{conversationId}/messages` 返回最近 20 轮成功问答。系统提示、工具调用和中间结果只参与本轮推理，Keel 不再保存整段推理快照。旧库中的 `t_keel_session_messages` 停止读写，历史数据不会自动删除。
 
 ## 从旧版升级
 
-- 已使用 DNS 服务名的远程绑定可继续使用。绑定实例 IP 的 Agent 需改用稳定服务名，先为新地址配置回调凭证，再重新发布。Channel 复用无需改表。
-- 从早期 SDK 实例注册方案升级时，先停止旧进程，在原 PostgreSQL 库执行一次 [升级脚本](deploy/upgrade-hooks.sql)，再启动新基座。脚本保留会话、记忆和历史发布记录，将未结束的旧任务标为失败。默认模式可继续使用，旧远程绑定需要按新地址重新发布。业务方需更新 SDK，换用部门服务令牌。新数据库无需运行该脚本。
+新库启动时自动建表。已有库先备份，等待在途 Run 结束并停止旧进程。以下脚本均只执行一次，按原版本选择起点。
+
+1. 仍使用 SDK 实例注册方案时，先执行 [服务绑定升级脚本](deploy/upgrade-hooks.sql)，后续按稳定服务名重新发布旧远程绑定。已有 DNS 逻辑地址可沿用。
+2. 使用旧记忆表 `t_keel_memory_change` 的库执行 [记忆与工具升级脚本](deploy/upgrade-memory.sql)，再启动新版 Keel。脚本保留原始消息、运行、凭证、长期事实和发布记录，去掉旧请求 ID 的内部前缀，移除重复的问答副本及旧授权表。曾改写或删除过事实的范围无法可靠还原旧依赖，保留原始对话，从新轮次重建短期上下文。
+3. 如有自定义的内部 `MemoryContextEngine`，按新版 SPI 在召回时返回 `Basis`，提交时使用随本轮传回的版本信息。仅实现业务 Hook 的应用无需接触数据库或该接口。
+4. 旧版含非空 `mcpCode` 的发布和同 JVM 绑定会停用。前者须审核工具范围后按通用工具重新发布，后者由管理员核实本地实现后重新发布。新 SDK 的结构化结果和取消 RPC 需要新版服务端。
 
 ## 本地验证
 

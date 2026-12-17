@@ -1,9 +1,8 @@
 package com.keel;
 
-import com.keel.runtime.ModelBudget;
-
 import com.keel.memory.MemoryStore;
 import com.keel.client.*;
+import com.keel.protocol.RunStatus;
 import com.keel.hook.*;
 import com.keel.runtime.HookContract;
 import io.grpc.StatusRuntimeException;
@@ -77,7 +76,7 @@ class KeelApplicationTest {
                     }
                 };
                 case "afterTool" -> (AfterToolHook) (ctx, value) -> dispatch(ctx,HookRequest.newBuilder().setAfterTool(value));
-                case "onRunFinish" -> (OnRunFinishHook) (ctx, value) -> dispatch(ctx,HookRequest.newBuilder().setOnRunFinish(value));
+                case "onRunFinish" -> (FinalizeAnswerHook) (ctx, value) -> dispatch(ctx,HookRequest.newBuilder().setOnRunFinish(value));
                 case "beforeMemoryWrite" -> (BeforeMemoryWriteHook) (ctx, value) -> dispatch(ctx,HookRequest.newBuilder().setBeforeMemoryWrite(value));
                 default -> throw new IllegalArgumentException(name);
             };
@@ -177,9 +176,7 @@ class KeelApplicationTest {
         jdbc.update("DELETE FROM t_keel_credential");
         jdbc.update("DELETE FROM t_keel_service_access");
         jdbc.update("DELETE FROM t_keel_audit_log");
-        jdbc.update("DELETE FROM t_keel_agent_mcp_grant");
         jdbc.update("DELETE FROM t_keel_agent");
-        jdbc.update("DELETE FROM t_keel_mcp");
         jdbc.update("DELETE FROM t_keel_run");
         jdbc.update("DELETE FROM t_keel_message");
         jdbc.update("DELETE FROM t_keel_session");
@@ -190,8 +187,6 @@ class KeelApplicationTest {
         configured = true;
         available = false;
         behavior = req -> pass();
-        jdbc.update("DELETE FROM t_keel_memory_turn");
-        jdbc.update("DELETE FROM t_keel_memory_change");
         jdbc.update("DELETE FROM t_keel_memory");
         jdbc.update("INSERT INTO t_keel_service_access VALUES('one',?,true)",ServiceAccess.hash("service-one"));
     }
@@ -202,28 +197,38 @@ class KeelApplicationTest {
 
     @Autowired MemoryContextEngine engine;
 
-    @Test
-    void memoryOverlaysChangesAndSeparatesScopes() {
-        String scope = "scope-test";
-        memory.change(scope, new MemoryStore.Change(0L, "预算", "30万"));
-        memory.compact();
-        memory.change(scope, new MemoryStore.Change(1L, "预算", "50万"));
-        assertEquals("50万", engine.load(scope, "session", 1000, 6).confirmedFacts().get("预算"));
-        assertTrue(engine.load("scope-other", "session", 1000, 6).confirmedFacts().isEmpty());
-        assertThrows(MemoryStore.Conflict.class, () -> memory.change(scope, new MemoryStore.Change(1L, "预算", "旧值")));
-        var turn = new MemoryContextEngine.TurnRecord(scope, "session", "one", "预算", "50万", 8, 0, 0,
-                new MemoryContextEngine.MemoryProposal("偏好", "未提供"));
-        engine.commit(turn);
-        engine.commit(turn);
-        assertEquals(1, memory.listRuns(scope, 10).size());
-        assertNull(memory.listRuns(scope, 1).get(0).result().proposal());
-        assertEquals(1, engine.load(scope, "session", 1000, 6).history().size());
-        assertEquals(1, engine.load(scope, "session", 20, 6).dropped());
-        assertTrue(engine.load(scope, "other", 1000, 6).history().isEmpty());
-        memory.change(scope, new MemoryStore.Change(2L, "预算", null));
-        memory.compact();
-        assertTrue(engine.load(scope, "session", 1000, 6).confirmedFacts().isEmpty());
-        assertTrue(engine.load(scope, "session", 1000, 6).history().isEmpty());
+    @Test void deletingOrReplacingAFactInvalidatesOnlyDependentTurns() throws Exception {
+        String id = create();
+        publish(Map.of("agentId",id,"config",Map.of("model","default")));
+        String a = session(id), b = session(id), scope = ServerlessRegistryService.computeScope("u-admin",id);
+        query(id,a,"prior A");
+        query(id,b,"prior B");
+        assertEquals(0,count("t_keel_memory"));
+        assertEquals(0,memory.listScopes(1).get(0).factCount());
+        memory.change(scope,new MemoryStore.Change(0L,"budget","30"));
+        query(id,a,"based on 30");
+        memory.change(scope,new MemoryStore.Change(1L,"locale","CN"));
+        assertEquals(2,engine.load(scope,a,1000,6,true).history().size());
+        memory.change(scope,new MemoryStore.Change(2L,"budget","50"));
+        var slice = engine.load(scope,a,1000,6,true);
+        assertEquals(Map.of("budget","50","locale","CN"),slice.confirmedFacts());
+        assertEquals(List.of("prior A"),slice.history().stream().map(MemoryContextEngine.ConversationTurn::question).toList());
+        assertEquals(1,slice.dropped());
+        assertTrue(engine.load("other",a,1000,6,true).history().isEmpty());
+        assertEquals(2,engine.load(scope,a,20,6,true).dropped());
+        query(id,a,"based on 50");
+        memory.change(scope,new MemoryStore.Change(3L,"budget",null));
+        assertThrows(MemoryStore.Conflict.class, () -> memory.change(scope,new MemoryStore.Change(3L,"budget","stale")));
+        assertEquals(Map.of("locale","CN"),memory.memory(scope).facts());
+        assertEquals(6,registry.getSessionTrace(a).messages().size());
+        assertEquals(4,memory.listRuns(scope,10).size());
+        assertEquals(4,memory.listScopes(1).get(0).runCount());
+        assertEquals(Map.of(scope,"部门助手 · u-admin"),registry.scopeLabels(Set.of("unknown",scope)));
+        query(id,b,"follow up");
+        assertTrue(observedLlmInputs.get(4).toString().contains("prior B"));
+        assertFalse(observedLlmInputs.get(4).toString().contains("prior A"));
+        memory.change(scope,new MemoryStore.Change(4L,"budget","30"));
+        assertEquals(1,engine.load(scope,a,1000,6,true).history().size());
     }
 
     private HttpResponse<String> post(String path, Object body, String token) throws Exception {
@@ -321,17 +326,16 @@ class KeelApplicationTest {
     private Map<String,Object> remote(String id, String... names) throws Exception {
         if (department == null) department = new HookService(binding(id,names),0,"1",CALLBACK,null,null);
         var body = target(id,department.port());
-        if (List.of(names).contains("executeTool")) body.put("tools",List.of(lookup(null)));
+        if (List.of(names).contains("executeTool")) body.put("tools",List.of(lookup()));
         return body;
     }
 
-    private Map<String,Object> lookup(String mcp) {
+    private Map<String,Object> lookup() {
         var tool = new HashMap<String,Object>();
         tool.put("name","lookup");
         tool.put("description","查询");
         tool.put("inputSchema",Map.of("type","object","required",List.of("id"),
                 "properties",Map.of("id",Map.of("type","string"))));
-        if (mcp != null) tool.put("mcpCode",mcp);
         return tool;
     }
 
@@ -471,7 +475,8 @@ class KeelApplicationTest {
         behavior = req -> HookReply.getDefaultInstance();
         assertTrue(ask(id,session).contains("FAILED"));
         assertEquals(4,count("t_keel_run WHERE status='FAILED'"));
-        assertEquals(0,count("t_keel_event WHERE kind LIKE 'HOOK_%'"));
+        assertEquals(4,count("t_keel_event WHERE kind='HOOK_FAILED'"));
+        assertEquals(0,count("t_keel_event WHERE kind='MODEL_FAILED'"));
         assertTrue(observedLlmInputs.isEmpty());
         var bad = remote(id,"beforeLLM");
         bad.put("serviceVersion","2");
@@ -502,7 +507,7 @@ class KeelApplicationTest {
         assertEquals(2,observedLlmInputs.size());
         assertTrue(observedLlmInputs.get(0).toString().contains("instruction"));
         assertTrue(callbacks.stream().anyMatch(c -> c.getBeforeMemoryWrite().hasProposal()));
-        assertNull(memory.listRuns(ServerlessRegistryService.computeScope("u-admin",id),1).get(0).result().proposal());
+        assertNull(memory.listRuns(ServerlessRegistryService.computeScope("u-admin",id),1).get(0).proposal());
         assertEquals(0,acquisitions.get());
     }
 
@@ -512,15 +517,17 @@ class KeelApplicationTest {
         return req.getContext().getStep() == 0 ? call("lookup","{\"id\":\"E1\"}") : answer("done");
     }
 
-    @Test void toolAuthorizationSurvivesRewriteAndMcpRevocation() throws Exception {
+    @Test void toolAuthorizationSurvivesRewriteAndRejectsOldGrantFields() throws Exception {
         String id = create();
         var m = remote(id,"beforeLLM","beforeTool","executeTool");
-        m.put("tools",List.of(lookup("finance")));
+        var old = lookup();
+        old.put("mcpCode","finance");
+        m.put("tools",List.of(old));
+        assertEquals(400,post("releases",m,ADMIN).statusCode());
+        m.put("tools",List.of(lookup()));
         publish(m);
         String session = session(id);
         behavior = KeelApplicationTest::lookupStep;
-        assertTrue(ask(id,session).contains("FAILED"));
-        registry.updateMcpGrants(id,List.of("finance"),"admin");
         assertTrue(query(id,session,"q").contains("done"));
         for (String name : List.of("sandbox_shell","unknown","lookup")) {
             behavior = req -> req.hasBeforeTool() ? HookReply.newBuilder().setAction(MODIFY)
@@ -528,9 +535,6 @@ class KeelApplicationTest {
                     : lookupStep(req);
             assertTrue(ask(id,session).contains("FAILED"));
         }
-        behavior = KeelApplicationTest::lookupStep;
-        registry.setMcpEnabled("finance",false,"admin");
-        assertTrue(ask(id,session).contains("FAILED"));
         assertEquals(1,callbacks.stream().filter(HookRequest::hasExecuteTool).count());
         assertEquals(0,acquisitions.get());
     }
@@ -685,7 +689,7 @@ class KeelApplicationTest {
         assertTrue(ask(id,session(id)).contains("TIMEOUT"));
         assertEquals(1,callbacks.stream().filter(HookRequest::hasExecuteTool).count());
         assertTrue(observedLlmInputs.isEmpty());
-        assertEquals(0,count("t_keel_memory_turn"));
+        assertEquals(0,count("t_keel_context_turn"));
     }
 
     @Test void saturatedPoolRejectsAndCancellingQueuedRunFreesCapacity() throws Exception {
@@ -712,7 +716,7 @@ class KeelApplicationTest {
             var rejected = assertThrows(StatusRuntimeException.class,
                     () -> client.query("u-admin",id,second,"rejected","retry").hasNext());
             assertEquals(io.grpc.Status.Code.RESOURCE_EXHAUSTED,rejected.getStatus().getCode());
-            assertEquals(0,count("t_keel_run WHERE request_id='agent-retry'"));
+            assertEquals(0,count("t_keel_run WHERE request_id='retry'"));
             assertEquals(0,count("t_keel_message WHERE content='rejected'"));
             assertEquals("",jdbc.queryForObject("SELECT title FROM t_keel_session WHERE conversation_id=?",String.class,second));
             String run = jdbc.queryForObject("SELECT id FROM t_keel_run WHERE status='RUNNING'",String.class);
@@ -732,7 +736,7 @@ class KeelApplicationTest {
                 assertTrue(out.toString().contains("默认回答"));
             }
             assertEquals(1,observedLlmInputs.size());
-            assertEquals(1,count("t_keel_run WHERE request_id='agent-retry' AND status='SUCCESS'"));
+            assertEquals(1,count("t_keel_run WHERE request_id='retry' AND status='SUCCESS'"));
         }
     }
 
@@ -742,11 +746,11 @@ class KeelApplicationTest {
         String sid = session(id);
         try (var lock = jdbc.getDataSource().getConnection(); var stmt = lock.createStatement()) {
             lock.setAutoCommit(false);
-            stmt.execute("LOCK TABLE t_keel_memory_turn IN SHARE MODE");
+            stmt.execute("LOCK TABLE t_keel_context_turn IN SHARE MODE");
             var task = CompletableFuture.supplyAsync(() -> {
                 try { return ask(id,sid); } catch (Exception e) { throw new CompletionException(e); }
             });
-            String waiting = "pg_locks WHERE relation='t_keel_memory_turn'::regclass AND NOT granted";
+            String waiting = "pg_locks WHERE relation='t_keel_context_turn'::regclass AND NOT granted";
             for (int i=0;i<100 && count(waiting)==0;i++) Thread.sleep(10);
             assertEquals(1,count(waiting));
             String run = jdbc.queryForObject("SELECT id FROM t_keel_run WHERE status='RUNNING'",String.class);
@@ -756,7 +760,7 @@ class KeelApplicationTest {
         }
         assertTrue(query(id,sid,"next").contains("默认回答"));
         assertEquals(1,count("t_keel_run WHERE status='CANCELLED'"));
-        assertEquals(1,count("t_keel_memory_turn"));
+        assertEquals(1,count("t_keel_context_turn"));
         assertEquals(1,count("t_keel_message WHERE role='assistant' AND content<>''"));
     }
 
@@ -765,19 +769,19 @@ class KeelApplicationTest {
         publish(Map.of("agentId",id,"config",Map.of("model","default")));
         String sid = session(id);
         jdbc.execute("CREATE FUNCTION slow_write() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN PERFORM pg_sleep(4); RETURN NEW; END$$");
-        jdbc.execute("CREATE TRIGGER slow_save BEFORE INSERT ON t_keel_memory_turn FOR EACH ROW EXECUTE FUNCTION slow_write()");
+        jdbc.execute("CREATE TRIGGER slow_save BEFORE INSERT ON t_keel_context_turn FOR EACH ROW EXECUTE FUNCTION slow_write()");
         try {
             assertTrue(ask(id,sid).contains("TIMEOUT"));
             assertEquals(1,count("t_keel_run WHERE status='TIMEOUT'"));
-            assertEquals(0,count("t_keel_memory_turn"));
+            assertEquals(0,count("t_keel_context_turn"));
             assertEquals(0,count("t_keel_message WHERE role='assistant' AND content<>''"));
             assertEquals(0,count("t_keel_event WHERE kind IN ('RUN_SUCCESS','MEMORY_WRITTEN')"));
         } finally {
-            jdbc.execute("DROP TRIGGER slow_save ON t_keel_memory_turn");
+            jdbc.execute("DROP TRIGGER slow_save ON t_keel_context_turn");
             jdbc.execute("DROP FUNCTION slow_write()");
         }
         assertTrue(query(id,sid,"next").contains("默认回答"));
-        assertEquals(1,count("t_keel_memory_turn"));
+        assertEquals(1,count("t_keel_context_turn"));
         assertFalse(observedLlmInputs.get(1).toString().contains("private-input"));
         assertEquals(List.of("next","默认回答"),registry.getSessionTrace(sid).messages().stream().map(AgentMessage::content).toList());
     }
@@ -829,7 +833,7 @@ class KeelApplicationTest {
             assertEquals(0,executor.getActiveCount());
             assertEquals(1,count("t_keel_run WHERE status='CANCELLED'"));
             assertTrue(observedLlmInputs.isEmpty());
-            assertEquals(0,count("t_keel_memory_turn"));
+            assertEquals(0,count("t_keel_context_turn"));
         }
     }
 
@@ -904,7 +908,7 @@ class KeelApplicationTest {
     @Test void differentAgentsOnOneServiceHaveSeparateCapabilities() throws Exception {
         String a = create(), unknown = create();
         String b = post("agents",Map.of("departmentId","two","name","other")).path("agentId").asText();
-        var both = KeelHooks.discover(a,(BeforeLLMHook)(ctx,q) -> answer("first"),new OnRunFinishHook() {
+        var both = KeelHooks.discover(a,(BeforeLLMHook)(ctx,q) -> answer("first"),new FinalizeAnswerHook() {
             public String agentId() { return b; }
             public HookReply execute(ExecutionContext ctx, String text) {
                 return HookReply.newBuilder().setAction(MODIFY).setAnswer(text+" second").build();
@@ -930,7 +934,7 @@ class KeelApplicationTest {
         assertTrue(query(a,session(a),"q").contains("first"));
         assertTrue(ask(unknown,session(unknown)).contains("FAILED"));
         var body = target(a,department.port());
-        body.put("tools",List.of(lookup(null)));
+        body.put("tools",List.of(lookup()));
         publish(body);
         assertTrue(ask(a,session(a)).contains("FAILED"));
         assertEquals(1,observedLlmInputs.size());
@@ -984,7 +988,7 @@ class KeelApplicationTest {
             assertTrue(query(id,sid,"hi").contains("ok"));
             assertEquals(0,count("t_keel_event"));
             assertEquals(0,count("t_keel_run WHERE status='RUNNING'"));
-            assertEquals(1,count("t_keel_memory_turn"));
+            assertEquals(1,count("t_keel_context_turn"));
         } finally { jdbc.execute("ALTER TABLE t_keel_event DROP CONSTRAINT reject_events"); }
         assertTrue(query(id,sid,"after").contains("ok"));
         assertEquals(1,count("t_keel_event WHERE kind='RUN_SUCCESS'"));
@@ -1040,5 +1044,238 @@ class KeelApplicationTest {
                 assertEquals(List.of(prompts.get(1).replace("second","first"), prompts.get(1)),prompts);
         }
         assertEquals(24,count("t_keel_run WHERE status='SUCCESS'"));
+    }
+
+    @Test void concurrentEditsUseCompareAndSetEvenForTheFirstFact() throws Exception {
+        String scope = "scope-a";
+        for (long expected : List.of(0L,1L)) {
+            var start = new CountDownLatch(1);
+            var writers = new ArrayList<CompletableFuture<Boolean>>();
+            for (var key : List.of("one","two","three","four")) {
+                writers.add(CompletableFuture.supplyAsync(() -> {
+                    try {
+                        start.await();
+                        memory.change(scope,new MemoryStore.Change(expected,key,"v"+expected));
+                        return true;
+                    } catch (MemoryStore.Conflict conflict) {
+                        return false;
+                    } catch (InterruptedException e) { throw new CompletionException(e); }
+                }));
+            }
+            start.countDown();
+            assertEquals(1,writers.stream().filter(CompletableFuture::join).count());
+            assertEquals(expected+1,memory.memory(scope).revision());
+        }
+        assertEquals(1,count("t_keel_memory"));
+        assertTrue(memory.memory("scope-b").facts().isEmpty());
+    }
+
+    @Test void twoSessionsCanRecallAndCommitWhileALongTermWriterIsBlocked() throws Exception {
+        String id = create();
+        publish(Map.of("agentId",id,"config",Map.of("model","default")));
+        String scope = ServerlessRegistryService.computeScope("u-admin",id);
+        memory.change(scope,new MemoryStore.Change(0L,"field","visible"));
+        String a = session(id), b = session(id);
+        try (var conn = jdbc.getDataSource().getConnection(); var stmt = conn.createStatement()) {
+            conn.setAutoCommit(false);
+            stmt.execute("UPDATE t_keel_memory SET facts='{}' WHERE scope='"+scope+"'");
+            var first = CompletableFuture.supplyAsync(() -> query(id,a,"one"));
+            var second = CompletableFuture.supplyAsync(() -> query(id,b,"two"));
+            CompletableFuture.allOf(first,second).get(2,TimeUnit.SECONDS);
+            assertEquals(2,observedLlmInputs.size());
+            assertTrue(observedLlmInputs.stream().allMatch(messages -> messages.toString().contains("visible")));
+            assertEquals(2,count("t_keel_context_turn WHERE revision=1"));
+            conn.rollback();
+        }
+    }
+
+    @Test void staleCompletionRemainsAuditableButCannotRestoreDeletedFactsOrConfirmAProposal() throws Exception {
+        String id = create();
+        var body = remote(id,"beforeLLM","beforeMemoryWrite");
+        body.put("config",Map.of("enableMemoryProposals",true));
+        publish(body);
+        String session = session(id), scope = ServerlessRegistryService.computeScope("u-admin",id);
+        memory.change(scope,new MemoryStore.Change(0L,"secret","old-value"));
+        behavior = req -> {
+            if (req.hasBeforeMemoryWrite()) return HookReply.newBuilder().setAction(MODIFY)
+                    .setProposal(Proposal.newBuilder().setKey("currency").setValue("USD")).build();
+            memory.change(scope,new MemoryStore.Change(1L,"secret",null));
+            return answer("derived old-value");
+        };
+        try (var client = KeelClient.local(rpc.getPort(),"service-one")) {
+            var result = client.execute("u-admin",id,session,"currency USD","original");
+            assertEquals("derived old-value",result.getAnswer());
+            assertTrue(callbacks.get(0).getBeforeLlm().toString().contains("old-value"));
+            assertEquals(1,count("t_keel_context_turn WHERE revision=1"));
+            assertEquals(2,registry.getSessionTrace(session).messages().size());
+            assertNull(memory.listRuns(scope,1).get(0).proposal());
+            assertThrows(MemoryStore.Conflict.class, () ->
+                    memory.confirm(scope,new MemoryStore.Confirmation(session,"original")));
+            behavior = req -> req.hasBeforeLlm() ? answer("safe") : pass();
+            assertEquals("safe",client.ask("u-admin",id,session,"next"));
+            assertFalse(callbacks.get(2).getBeforeLlm().toString().contains("old-value"));
+        }
+    }
+
+    @Test void skippedRecallStillInheritsOnlyDependenciesFromSelectedHistory() throws Exception {
+        String id = create();
+        publish(remote(id,"beforeRecall","beforeLLM"));
+        String a = session(id), b = session(id), scope = ServerlessRegistryService.computeScope("u-admin",id);
+        memory.change(scope,new MemoryStore.Change(0L,"field","visible"));
+        behavior = req -> req.hasBeforeLlm() ? answer("dependent") : pass();
+        query(id,a,"use memory");
+        behavior = req -> req.hasBeforeRecall()
+                ? HookReply.newBuilder().setAction(SKIP).setFacts(Facts.getDefaultInstance()).build()
+                : answer("copied");
+        query(id,a,"follow up");
+        query(id,b,"independent");
+        memory.change(scope,new MemoryStore.Change(1L,"field",null));
+        assertTrue(engine.load(scope,a,10000,6,false).history().isEmpty());
+        assertEquals(1,engine.load(scope,b,10000,6,false).history().size());
+        assertEquals(3,count("t_keel_context_turn"));
+    }
+
+    @Test void proposedFactsRequireACommittedTurnAndAreConfirmedOnlyOnce() throws Exception {
+        String id = create();
+        publish(Map.of("agentId",id,"config",Map.of("model","default","enableMemoryProposals",true)));
+        String a = session(id), b = session(id), scope = ServerlessRegistryService.computeScope("u-admin",id);
+        query(id,a,"请记住币种港元");
+        var proposal = memory.listRuns(scope,1).get(0);
+        assertNotNull(proposal.proposal());
+        assertEquals(1,memory.pending(scope,0).size());
+        assertTrue(memory.memory(scope).facts().isEmpty());
+        var request = new MemoryStore.Confirmation(a,proposal.requestId());
+        assertThrows(MemoryStore.Conflict.class, () ->
+                memory.confirm(scope,new MemoryStore.Confirmation(b,proposal.requestId())));
+        assertEquals(Map.of("币种","港元"),memory.confirm(scope,request).facts());
+        assertTrue(memory.pending(scope,1).isEmpty());
+        assertThrows(MemoryStore.Conflict.class, () -> memory.confirm(scope,request));
+        query(id,b,"other");
+        assertTrue(observedLlmInputs.get(2).toString().contains("港元"));
+        memory.change(scope,new MemoryStore.Change(1L,"币种",null));
+        assertTrue(engine.load(scope,a,10000,6,true).history().isEmpty());
+        assertTrue(engine.load(scope,b,10000,6,true).history().isEmpty());
+        assertEquals(2,count("t_keel_context_turn"));
+    }
+
+    @Test void defaultModelBudgetAppliesOnlyAfterTheCustomModelDecision() throws Exception {
+        String id = create();
+        publish(remote(id,"beforeLLM","executeTool"));
+        String large = "X".repeat(66_000);
+        behavior = req -> req.hasExecuteTool() ? KeelHooks.toolResult(large) : lookupStep(req);
+        assertTrue(query(id,session(id),"custom").contains("done"));
+        assertTrue(callbacks.get(2).getBeforeLlm().toString().contains(large));
+        assertTrue(memory.listRuns(null,1).get(0).inputBytes() > 66_000);
+        behavior = req -> req.hasExecuteTool() ? KeelHooks.toolResult(large)
+                : req.getContext().getStep() == 0 ? lookupStep(req) : pass();
+        assertTrue(ask(id,session(id)).contains("FAILED"));
+        assertTrue(observedLlmInputs.isEmpty());
+    }
+
+    @Test void aPublishedToolIsPinnedButAgentDisableStillStopsDispatch() throws Exception {
+        String id = create();
+        var body = remote(id,"beforeLLM","beforeTool","executeTool");
+        String old = publish(body), session = session(id);
+        behavior = req -> {
+            if (req.hasBeforeTool()) {
+                try { publish(Map.of("agentId",id,"config",Map.of("model","default"))); }
+                catch (Exception e) { throw new CompletionException(e); }
+            }
+            return lookupStep(req);
+        };
+        assertTrue(query(id,session,"first").contains("done"));
+        assertTrue(callbacks.stream().allMatch(req -> req.getContext().getReleaseId().equals(old)));
+        assertTrue(query(id,session,"second").contains("默认回答"));
+        publish(body);
+        behavior = req -> {
+            if (req.hasBeforeTool()) registry.setAgentStatus(id,"DISABLED","admin");
+            return lookupStep(req);
+        };
+        assertTrue(ask(id,session).contains("FAILED"));
+        assertEquals(1,callbacks.stream().filter(HookRequest::hasExecuteTool).count());
+    }
+
+    @Test void departmentsCannotPublishLocalHooksAndAdminMustBindAnImplementation() throws Exception {
+        String id = create();
+        var release = publish(Map.of("agentId",id,"config",Map.of("model","default")));
+        var body = Map.of("agentId",id,"localHooks",true);
+        assertEquals(403,post("releases",body,"service-one").statusCode());
+        assertEquals("FAILED",post("releases",body).path("status").asText());
+        assertEquals(release,registry.requireActiveAgent(id,new ServiceAccess.Caller("one",true)).releaseId());
+        jdbc.update("INSERT INTO t_keel_agent(agent_id,name,department_id) VALUES('agt_local','local','one')");
+        assertEquals("FAILED",post("releases",Map.of("agentId","agt_local","localHooks",true,
+                "tools",List.of(lookup()))).path("status").asText());
+    }
+
+    @Test void sdkReplaysTypedResultsWithTheSameTraceAndReportsFailures() throws Exception {
+        String id = create();
+        publish(remote(id,"beforeLLM"));
+        String sid = session(id);
+        behavior = req -> answer(req.getContext().getRequestId());
+        try (var client = KeelClient.local(rpc.getPort(),"service-one")) {
+            var result = client.execute("u-admin",id,sid,"first","req-1");
+            assertEquals("req-1",result.getAnswer());
+            assertEquals(32,result.getTraceId().length());
+            assertEquals(RunStatus.SUCCESS,result.getStatus());
+            assertEquals(result,client.execute("u-admin",id,sid,"first","req-1"));
+            var replay = client.query("u-admin",id,sid,"first","req-1");
+            assertEquals(result.getTraceId(),replay.next().getResult().getTraceId());
+            replay.forEachRemaining(e -> {});
+            assertEquals(1,callbacks.size());
+            behavior = req -> { throw new IllegalStateException(); };
+            var failed = client.execute("u-admin",id,sid,"second","req-2");
+            assertEquals(RunStatus.FAILED,failed.getStatus());
+            assertEquals("HOOK_FAILED",failed.getErrorCode());
+            assertEquals(failed,client.execute("u-admin",id,sid,"second","req-2"));
+            var err = assertThrows(KeelClient.RunException.class, () -> client.ask("u-admin",id,sid,"third"));
+            assertEquals(RunStatus.FAILED,err.result().getStatus());
+            assertEquals(3,callbacks.size());
+        }
+    }
+
+    @Test void grpcCancelIsDepartmentScopedAndIdempotent() throws Exception {
+        String id = create();
+        publish(remote(id,"beforeLLM"));
+        String sid = session(id);
+        jdbc.update("INSERT INTO t_keel_service_access VALUES('two',?,false)",ServiceAccess.hash("other"));
+        var release = new CountDownLatch(1);
+        behavior = req -> {
+            try { release.await(4,TimeUnit.SECONDS); }
+            catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            return answer("late");
+        };
+        try (var client = KeelClient.local(rpc.getPort(),"service-one");
+             var other = KeelClient.local(rpc.getPort(),"other")) {
+            var events = client.query("u-admin",id,sid,"stop","cancel-1");
+            var meta = events.next().getResult();
+            assertFalse(meta.getRunId().isEmpty());
+            var denied = assertThrows(StatusRuntimeException.class, () -> other.cancel(meta.getRunId()));
+            assertEquals(io.grpc.Status.Code.NOT_FOUND,denied.getStatus().getCode());
+            client.cancel(meta.getRunId());
+            client.cancel(meta.getRunId());
+            events.forEachRemaining(e -> {});
+            var replay = client.execute("u-admin",id,sid,"stop","cancel-1");
+            assertEquals(RunStatus.CANCELLED,replay.getStatus());
+            assertEquals(meta.getRunId(),replay.getRunId());
+            assertEquals(meta.getTraceId(),replay.getTraceId());
+            assertEquals(0,count("t_keel_context_turn"));
+        } finally { release.countDown(); }
+    }
+
+    @Test void finalizeAnswerRunsBeforeCommitAndCannotReportSuccess() throws Exception {
+        String id = create();
+        publish(remote(id,"onRunFinish","beforeMemoryWrite"));
+        behavior = req -> req.hasOnRunFinish()
+                ? HookReply.newBuilder().setAction(MODIFY).setAnswer("prepared").build() : pass();
+        jdbc.execute("ALTER TABLE t_keel_context_turn ADD CONSTRAINT reject_commit CHECK(false) NOT VALID");
+        try (var client = KeelClient.local(rpc.getPort(),ADMIN)) {
+            var outcome = client.execute("u-admin",id,session(id),"fail");
+            assertEquals(RunStatus.FAILED,outcome.getStatus());
+            assertEquals("",outcome.getAnswer());
+            assertTrue(callbacks.get(0).hasOnRunFinish());
+            assertEquals("prepared",callbacks.get(1).getBeforeMemoryWrite().getAnswer());
+            assertEquals(0,count("t_keel_event WHERE kind IN ('RUN_SUCCESS','MEMORY_WRITTEN')"));
+            assertEquals(0,count("t_keel_context_turn"));
+        } finally { jdbc.execute("ALTER TABLE t_keel_context_turn DROP CONSTRAINT reject_commit"); }
     }
 }

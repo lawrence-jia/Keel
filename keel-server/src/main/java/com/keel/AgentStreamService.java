@@ -4,6 +4,8 @@ import com.keel.GlobalErrors.BizException;
 import com.keel.HostedAgentExecutionEngine.HostedExecutionResult;
 import com.keel.ServerlessRegistryService.AgentRecord;
 import com.keel.ServiceAccess.Caller;
+import com.keel.protocol.RunResult;
+import com.keel.protocol.RunStatus;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.http.HttpStatus;
@@ -19,7 +21,8 @@ import java.util.concurrent.*;
 @Service
 public class AgentStreamService {
     public interface Events {
-        void send(String type, Object data);
+        void send(String type, Object data, RunResult result);
+        default void send(String type, Object data) { send(type,data,null); }
         void complete();
         void onDisconnect(Runnable action);
     }
@@ -44,9 +47,9 @@ public class AgentStreamService {
             this.stream = stream;
         }
 
-        synchronized void send(String kind, Object data) {
+        synchronized void progress(String stage) {
             var target = stream;
-            if (!done && target != null) target.send(kind,data);
+            if (!done && target != null) target.send("progress",Map.of("stage",stage));
         }
 
         @Override public void run() {
@@ -60,11 +63,12 @@ public class AgentStreamService {
                         return;
                     }
                     trace.queued(queued);
+                    var target = stream;
+                    if (target != null) meta(target,id,input.sessionId(),messageId,trace.traceId);
                 }
-                send("meta",Map.of("conversationId",input.sessionId(),"taskId",id,"messageId",messageId,"traceId",trace.traceId));
                 registry.requireEnabled(agent);
                 var output = engine.execute(input,agent,deadline,() -> done,trace,
-                        stage -> send("progress",Map.of("stage",stage)));
+                        this::progress);
                 complete(this,output);
             } catch (BizException ex) {
                 fail(this,"FAILED",ex.code(),ex.getMessage());
@@ -116,10 +120,10 @@ public class AgentStreamService {
         String question = Objects.toString(input.question(),"").trim();
         if (question.isEmpty() || question.length() > 4000) throw new BizException("问题不能为空且不能超过 4000 字符");
         String request = input.requestId() == null ? UUID.randomUUID().toString() : input.requestId();
-        if (!request.matches("[a-zA-Z0-9_-]{1,58}")) throw new BizException("请求标识无效");
+        if (!request.matches("[a-zA-Z0-9_-]{1,64}")) throw new BizException("请求标识无效");
         if (input.sessionId() == null || input.sessionId().isBlank()) throw new BizException("缺少 sessionId");
         var agent = registry.requireActiveAgent(input.agentId(),caller);
-        var run = new Run(agent,new AskInput(input.userId(),question,agent.agentId(),"agent-"+request,input.sessionId()),stream);
+        var run = new Run(agent,new AskInput(input.userId(),question,agent.agentId(),request,input.sessionId()),stream);
         stream.onDisconnect(() -> run.stream = null);
         Map<String,Object> previous;
         // The worker takes this same lock before starting. Only a committed Run becomes active.
@@ -140,9 +144,10 @@ public class AgentStreamService {
         if (previous != null) {
             String id = (String) previous.get("id");
             String msg = (String) previous.get("assistant_message_id");
-            stream.send("meta", Map.of("taskId",id,"messageId",msg,"conversationId",input.sessionId()));
-            respond(stream,id,input.sessionId(),msg,(String)previous.get("status"),
-                    (String)previous.get("content"),(String)previous.get("error_message"));
+            String trace = Objects.toString(previous.get("trace_id"),"");
+            meta(stream,id,input.sessionId(),msg,trace);
+            respond(stream,id,input.sessionId(),msg,trace,(String)previous.get("status"),
+                    (String)previous.get("content"),(String)previous.get("error_code"),(String)previous.get("error_message"));
         }
     }
 
@@ -159,7 +164,7 @@ public class AgentStreamService {
         String scope = ServerlessRegistryService.computeScope(q.userId(),q.agentId());
         String fingerprint = ServiceAccess.hash(scope + "\n" + sid + "\n" + q.question());
         var rows = db.queryForList("""
-                SELECT r.id, r.assistant_message_id, r.request_fingerprint, r.status, r.error_message, m.content
+                SELECT r.id, r.assistant_message_id, r.request_fingerprint, r.trace_id, r.status, r.error_code, r.error_message, m.content
                 FROM t_keel_run r JOIN t_keel_message m ON m.id=r.assistant_message_id
                 WHERE r.user_id=? AND r.agent_id=? AND r.request_id=?
                 """,q.userId(),q.agentId(),q.requestId());
@@ -211,7 +216,7 @@ public class AgentStreamService {
         if (!committed) throw new TimeoutException();
         synchronized (run) {
             run.trace.event("MEMORY_WRITTEN");
-            finish(run,"SUCCESS",res.answer(),null,true);
+            finish(run,"SUCCESS",res.answer(),null,null,true);
         }
     }
 
@@ -221,18 +226,18 @@ public class AgentStreamService {
             if (db.update("""
                     UPDATE t_keel_run SET status=?,error_code=?,error_message=?,finished_at=clock_timestamp(),update_time=clock_timestamp()
                     WHERE id=? AND status='RUNNING'
-                    """,status,code,message,run.id) == 1) finish(run,status,null,message,true);
+                    """,status,code,message,run.id) == 1) finish(run,status,null,code,message,true);
             else observeTerminal(run);
         }
     }
 
     private void observeTerminal(Run run) {
-        var row = db.queryForMap("SELECT status,error_message FROM t_keel_run WHERE id=?",run.id);
+        var row = db.queryForMap("SELECT status,error_code,error_message FROM t_keel_run WHERE id=?",run.id);
         if ("SUCCESS".equals(row.get("status"))) return; // The committing worker delivers the answer.
-        finish(run,(String)row.get("status"),null,(String)row.get("error_message"),false);
+        finish(run,(String)row.get("status"),null,(String)row.get("error_code"),(String)row.get("error_message"),false);
     }
 
-    private void finish(Run run, String status, String answer, String error, boolean ownsTransition) {
+    private void finish(Run run, String status, String answer, String code, String error, boolean ownsTransition) {
         run.done = true;
         active.remove(run.id,run);
         if (run.runner == null) executor.remove(run);
@@ -240,17 +245,27 @@ public class AgentStreamService {
         if (run.trace != null) run.trace.finish(status,ownsTransition);
         else if (ownsTransition) telemetry.terminal(run.id,status);
         var target = run.stream;
-        if (target != null) respond(target,run.id,run.input.sessionId(),run.messageId,status,answer,error);
+        if (target != null) respond(target,run.id,run.input.sessionId(),run.messageId,
+                run.trace == null ? "" : run.trace.traceId,status,answer,code,error);
     }
 
-    private static void respond(Events stream, String id, String session, String message, String status,
-                                String answer, String error) {
+    private static void meta(Events stream, String id, String session, String message, String trace) {
+        var result = RunResult.newBuilder().setRunId(id).setTraceId(trace).build();
+        stream.send("meta",Map.of("conversationId",session,"taskId",id,"runId",id,
+                "messageId",message,"traceId",trace),result);
+    }
+
+    private static void respond(Events stream, String id, String session, String message, String trace,
+                                String status, String answer, String code, String error) {
+        var result = RunResult.newBuilder().setRunId(id).setTraceId(trace).setStatus(RunStatus.valueOf(status))
+                .setAnswer(Objects.toString(answer,"")).setErrorCode(Objects.toString(code,""))
+                .setErrorMessage(Objects.toString(error,"")).build();
         if ("SUCCESS".equals(status) || "CANCELLED".equals(status)) {
-            if (answer != null && !answer.isEmpty())
-                stream.send("message",Map.of("type","response","delta",answer,"sequence",1));
+            if ("SUCCESS".equals(status)) stream.send("message",Map.of("type","response","delta",answer,"sequence",1));
             stream.send("SUCCESS".equals(status) ? "finish" : "cancel",
-                    Map.of("conversationId",session,"taskId",id,"messageId",message,"status",status));
-        } else stream.send("error",Map.of("status",status,"error",Objects.toString(error,"执行失败")));
+                    Map.of("conversationId",session,"taskId",id,"runId",id,"messageId",message,"status",status),result);
+        } else stream.send("error",Map.of("runId",id,"status",status,"code",result.getErrorCode(),
+                "error",result.getErrorMessage()),result);
         stream.complete();
     }
 
