@@ -1,0 +1,78 @@
+package com.keel;
+
+import com.keel.GlobalErrors.BizException;
+import com.keel.ReleaseController.Manifest;
+import com.keel.client.KeelHooks;
+import com.keel.hook.*;
+import com.keel.runtime.HookContract;
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.stereotype.Component;
+
+import java.net.InetSocketAddress;
+import java.net.URI;
+import java.util.Set;
+import java.util.concurrent.TimeoutException;
+
+@Component
+record HookFinder(KeelHooks local, CredentialStore credentials, @Value("${keel.environment}") String env) {
+    static InetSocketAddress address(String target) {
+        if (target == null || !target.matches("[a-zA-Z0-9.-]{1,253}:[0-9]{1,5}"))
+            throw new BizException("请提供 Hook 服务 host:port");
+        var uri = URI.create("https://" + target);
+        if (uri.getHost() == null || uri.getPort() < 1 || uri.getPort() > 65535) throw new BizException("服务地址无效");
+        return InetSocketAddress.createUnresolved(uri.getHost(), uri.getPort());
+    }
+
+    private String alias(String dept, String target, String version) {
+        return ServiceAccess.hash(String.join("\n",env,dept,target,version));
+    }
+
+    void setToken(String dept, String target, String version, String token) {
+        address(target);
+        if (token == null || !token.matches("[!-~]{32,512}")) throw new BizException("回调凭证无效");
+        credentials.put("admin","hooks",alias(dept,target,version),token);
+    }
+
+    String requireToken(String dept, Manifest m) {
+        return credentials.resolve("hooks",alias(dept,m.hookAddress(),m.serviceVersion()));
+    }
+
+    HookInvoker find(Manifest m, ExecutionContext ctx, Set<String> tools, long deadline, Telemetry.Run trace)
+            throws TimeoutException {
+        if (!m.localHooks() && m.hookAddress() == null) return HookInvoker.empty();
+        long start = System.nanoTime();
+        String stage = m.localHooks() ? "localLookup" : "describe";
+        HookInvoker hooks = null;
+        try {
+            if (m.localHooks()) {
+                var binding = local.find(ctx.getAgentId());
+                if (binding == null) throw new BizException("没有匹配的本地实现");
+                hooks = new HookInvoker(binding, null);
+            } else {
+                hooks = HookProxyFactory.connect(address(m.hookAddress()), requireToken(ctx.getDepartmentId(),m),
+                        ctx, deadline);
+            }
+            var caps = hooks.binding().capabilities();
+            if (!"v1".equals(caps.getContractVersion()) || !HookContract.NAMES.containsAll(caps.getHooksList())
+                    || !caps.getToolsList().containsAll(tools)
+                    || !tools.isEmpty() && !caps.getHooksList().contains("executeTool"))
+                throw new BizException("Hook 契约不兼容或缺少所需工具");
+            trace.hook(stage,ctx.getServiceVersion(),"OK",start);
+            return hooks;
+        } catch (Exception e) {
+            if (hooks != null) hooks.close();
+            throw failure(stage, ctx, trace, start, e);
+        }
+    }
+
+    static BizException failure(String stage, ExecutionContext ctx, Telemetry.Run trace, long start, Exception e)
+            throws TimeoutException {
+        String reason = e instanceof StatusRuntimeException rpc ? rpc.getStatus().getCode().name()
+                : e instanceof TimeoutException ? Status.Code.DEADLINE_EXCEEDED.name() : "INVALID_OR_UNAVAILABLE";
+        trace.hookFailed(stage,ctx.getServiceVersion(),reason,start);
+        if ("DEADLINE_EXCEEDED".equals(reason)) throw new TimeoutException();
+        return new BizException("Hook 执行失败 " + stage + " " + reason);
+    }
+}

@@ -8,9 +8,6 @@ CREATE TABLE IF NOT EXISTS t_keel_agent (
     tools_json text,
     requested_mcps_json text,
     status varchar(16) not null default 'ENABLED',
-    access_mode varchar(16) not null default 'PUBLIC',
-    worker_id varchar(64),
-    last_seen timestamp,
     create_time timestamp not null default current_timestamp,
     update_time timestamp not null default current_timestamp
 );
@@ -21,8 +18,6 @@ CREATE TABLE IF NOT EXISTS t_keel_mcp (
     description varchar(500),
     tools_json text,
     enabled smallint not null default 1,
-    worker_id varchar(64),
-    last_seen timestamp,
     create_time timestamp not null default current_timestamp,
     update_time timestamp not null default current_timestamp
 );
@@ -35,15 +30,6 @@ CREATE TABLE IF NOT EXISTS t_keel_agent_mcp_grant (
     primary key (agent_id, mcp_code)
 );
 
-CREATE TABLE IF NOT EXISTS t_keel_user_agent_grant (
-    user_id varchar(64) not null,
-    agent_id varchar(64) not null,
-    granted_by varchar(64),
-    remark varchar(255),
-    create_time timestamp not null default current_timestamp,
-    primary key (user_id, agent_id)
-);
-
 CREATE TABLE IF NOT EXISTS t_keel_session_messages (
     conversation_id varchar(64) not null,
     agent_id varchar(64) not null,
@@ -51,10 +37,6 @@ CREATE TABLE IF NOT EXISTS t_keel_session_messages (
     scope varchar(128) not null,
     scope_label varchar(255),
     messages_json text not null,
-    artifacts_json text,
-    mutation_logs_json text,
-    version bigint not null default 0,
-    proactive_dirty smallint not null default 0,
     update_time timestamp not null default current_timestamp,
     primary key (conversation_id, agent_id)
 );
@@ -68,3 +50,37 @@ CREATE TABLE IF NOT EXISTS t_keel_audit_log (
     detail varchar(500),
     create_time timestamp not null default current_timestamp
 );
+
+CREATE TABLE IF NOT EXISTS t_keel_release (
+    release_id varchar(64) primary key,
+    environment varchar(64) not null,
+    department_id varchar(64) not null,
+    manifest text not null,
+    status varchar(16) not null,
+    error varchar(500),
+    create_time timestamp not null default current_timestamp
+);
+CREATE TABLE IF NOT EXISTS t_keel_service_access (
+    department_id varchar(64) primary key,
+    token_hash varchar(64) not null unique,
+    can_publish boolean not null default false
+);
+
+-- Existing installations retain historical rows. Only explicitly bound agents can accept requests.
+ALTER TABLE t_keel_agent ADD COLUMN IF NOT EXISTS release_id varchar(64);
+ALTER TABLE t_keel_agent ADD COLUMN IF NOT EXISTS department_id varchar(64);
+ALTER TABLE t_keel_mcp ADD COLUMN IF NOT EXISTS release_id varchar(64);
+ALTER TABLE t_keel_mcp ADD COLUMN IF NOT EXISTS department_id varchar(64);
+
+CREATE TABLE IF NOT EXISTS t_keel_credential (
+    namespace varchar(64) not null,
+    alias varchar(64) not null,
+    nonce bytea not null,
+    ciphertext bytea not null,
+    update_time timestamptz not null default now(),
+    primary key(namespace,alias)
+);
+
+-- Require a new explicit binding for releases predating the single-agent manifest.
+UPDATE t_keel_agent a SET release_id=NULL FROM t_keel_release r
+WHERE a.release_id=r.release_id AND (r.manifest::jsonb->>'agentId') IS DISTINCT FROM a.agent_id;

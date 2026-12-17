@@ -1,7 +1,6 @@
 package com.keel;
 
 import com.keel.memory.MemoryStore;
-import com.keel.AuthGuard.AuthUser;
 import com.keel.ServerlessRegistryService.RegistryView;
 import com.keel.ServerlessRegistryService.SessionTraceView;
 import jakarta.servlet.http.HttpServletRequest;
@@ -16,7 +15,7 @@ public class AdminController {
     public record PutMemoryBody(String scope, long expected, String key, String value) {}
     public record ConfirmBody(String scope, String conversationId, String requestId) {}
     public record AgentStatusBody(String status) {}
-    public record GovernanceBody(String accessMode, List<String> authorizedUserIds, List<String> grantedMcps) {}
+    public record GovernanceBody(List<String> grantedMcps) {}
     public record McpStatusBody(boolean enabled) {}
 
     public record FactView(String key, String value) {}
@@ -24,26 +23,36 @@ public class AdminController {
     public record MemoryView(String scope, String label, long revision, long applied,
                              List<FactView> facts, List<ProposalView> pendingProposals) {}
     public record ScopeView(String scope, String label, long revision, long applied, int factCount, int runCount) {}
-    public record SourceView(String documentId, String chunkId, long version, String digest) {}
     public record RunView(long generation, String scope, String label, String conversationId, String requestId,
                           String question, String answer, long revision, long applied,
-                          int inputBytes, int dropped, int searches,
-                          List<SourceView> sources, ProposalView proposal) {}
+                          int inputBytes, int dropped, int toolCalls, ProposalView proposal) {}
     public record OverviewView(List<ScopeView> scopes, List<RunView> runs) {}
 
-    private final AuthGuard auth;
+    private final ServiceAccess auth;
     private final MemoryStore memory;
     private final ServerlessRegistryService registry;
+    private final CredentialStore credentials;
     private final int serverPort;
-    private final int workerPort;
-    public AdminController(AuthGuard auth, MemoryStore memory, ServerlessRegistryService registry,
+    private final int grpcPort;
+    public AdminController(ServiceAccess auth, MemoryStore memory, ServerlessRegistryService registry, CredentialStore credentials,
                                @Value("${server.port:8088}") int serverPort,
-                               @Value("${keel.worker-port:9095}") int workerPort) {
+                               @Value("${keel.grpc-port:9095}") int grpcPort) {
         this.auth = auth;
+        this.credentials = credentials;
         this.memory = memory;
         this.registry = registry;
         this.serverPort = serverPort;
-        this.workerPort = workerPort;
+        this.grpcPort = grpcPort;
+    }
+
+    public record Credential(String value) {}
+
+    @PutMapping("/admin/credentials/{namespace}/{alias}")
+    public ApiResult<Void> credential(@PathVariable String namespace, @PathVariable String alias,
+                                      @RequestBody Credential body, HttpServletRequest request) {
+        auth.requireAdmin(request);
+        credentials.put("admin",namespace,alias,body.value());
+        return ApiResult.ok(null);
     }
 
     @GetMapping("/health")
@@ -52,9 +61,8 @@ public class AdminController {
         Map<String, Object> info = new LinkedHashMap<>();
         info.put("status", memoryStatus);
         info.put("keelPort", serverPort);
-        info.put("workerPort", workerPort);
+        info.put("grpcPort", grpcPort);
         info.put("memoryStatus", memoryStatus);
-        info.put("onlineWorkers", registry.onlineWorkerCount());
         info.put("onlineAgents", registry.onlineAgentCount());
         return ApiResult.ok(info);
     }
@@ -114,25 +122,24 @@ public class AdminController {
     public ApiResult<RegistryView> setAgentStatus(@PathVariable String agentId,
                                                   @RequestBody AgentStatusBody body,
                                                   HttpServletRequest req) {
-        AuthUser admin = auth.requireAdmin(req);
-        return ApiResult.ok(registry.setAgentStatus(agentId, body.status(), admin.username()));
+        auth.requireAdmin(req);
+        return ApiResult.ok(registry.setAgentStatus(agentId, body.status(), "admin"));
     }
 
     @PutMapping("/admin/agents/{agentId}/governance")
     public ApiResult<RegistryView> updateGovernance(@PathVariable String agentId,
                                                     @RequestBody GovernanceBody body,
                                                     HttpServletRequest req) {
-        AuthUser admin = auth.requireAdmin(req);
-        return ApiResult.ok(registry.updateAgentGovernance(agentId, body.accessMode(),
-                body.authorizedUserIds(), body.grantedMcps(), admin.username()));
+        auth.requireAdmin(req);
+        return ApiResult.ok(registry.updateMcpGrants(agentId, body.grantedMcps(), "admin"));
     }
 
     @PatchMapping("/admin/mcps/{mcpCode}/status")
     public ApiResult<RegistryView> setMcpStatus(@PathVariable String mcpCode,
                                                 @RequestBody McpStatusBody body,
                                                 HttpServletRequest req) {
-        AuthUser admin = auth.requireAdmin(req);
-        return ApiResult.ok(registry.setMcpEnabled(mcpCode, body.enabled(), admin.username()));
+        auth.requireAdmin(req);
+        return ApiResult.ok(registry.setMcpEnabled(mcpCode, body.enabled(), "admin"));
     }
 
     @GetMapping("/admin/sessions/{conversationId}/messages")
@@ -160,6 +167,6 @@ public class AdminController {
         var result = row.result();
         return new RunView(row.generation(), row.scope(), labels.getOrDefault(row.scope(), row.scope()),
                 row.conversation(), row.requestId(), row.question(), result.answer(), result.revision(),
-                result.applied(), result.inputBytes(), result.dropped(), result.toolCalls(), List.of(), proposal(row));
+                result.applied(), result.inputBytes(), result.dropped(), result.toolCalls(), proposal(row));
     }
 }

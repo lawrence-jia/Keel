@@ -1,0 +1,24 @@
+syntax = "proto3";
+package keel.v1;
+option java_package = "com.keel.protocol";
+option java_multiple_files = true;
+
+service Keel {
+  rpc CreateSession(CreateSessionRequest) returns (CreateSessionReply);
+  rpc Query(QueryRequest) returns (stream QueryEvent);
+}
+message CreateSessionRequest {
+  string user_id = 1;
+  string agent_id = 2;
+}
+message CreateSessionReply { string session_id = 1; }
+message QueryRequest {
+  string user_id = 1;
+  string agent_id = 2;
+  string session_id = 3;
+  string query = 4;
+}
+message QueryEvent {
+  string type = 1;
+  string data_json = 2;
+}

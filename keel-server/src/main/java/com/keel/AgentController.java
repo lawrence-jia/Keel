@@ -1,8 +1,6 @@
 package com.keel;
 
 import com.keel.AgentStreamService.AskInput;
-import com.keel.AuthGuard.AuthUser;
-import com.keel.ServerlessRegistryService.CatalogAgentView;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.http.MediaType;
@@ -13,43 +11,38 @@ import java.util.List;
 
 @RestController
 @RequestMapping("/api/keel/agent")
-public class AgentController {
-    private final AuthGuard auth;
-    private final AgentStreamService streams;
-    private final ServerlessRegistryService registry;
-
-    public AgentController(AuthGuard auth, AgentStreamService streams, ServerlessRegistryService registry) {
-        this.auth = auth;
-        this.streams = streams;
-        this.registry = registry;
-    }
-
-    @GetMapping("/catalog")
-    public ApiResult<List<CatalogAgentView>> catalog(HttpServletRequest req) {
-        AuthUser user = auth.requireUser(req);
-        return ApiResult.ok(registry.listCatalogForUser(user.userId()));
-    }
-
+public record AgentController(ServiceAccess auth, AgentStreamService streams) {
     @PostMapping(value = "/ask", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public SseEmitter ask(@RequestBody AskInput input, HttpServletRequest req, HttpServletResponse res) {
-        AuthUser user = auth.requireUser(req);
         res.setHeader("Cache-Control", "no-cache, no-store, no-transform");
         res.setHeader("X-Accel-Buffering", "no");
-        return streams.startAsk(user, input);
+        var stream = new HttpStream();
+        streams.startAsk(auth.requireService(req), input, stream);
+        return stream.emitter;
     }
 
     @PostMapping("/stop")
     public ApiResult<Void> stop(@RequestParam String taskId, HttpServletRequest req) {
-        AuthUser user = auth.requireUser(req);
-        streams.stop(user, taskId);
+        streams.stop(auth.requireService(req), taskId);
         return ApiResult.ok(null);
     }
 
-    @GetMapping(value = "/resume", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-    public SseEmitter resume(@RequestParam String taskId, HttpServletRequest req, HttpServletResponse res) {
-        AuthUser user = auth.requireUser(req);
-        res.setHeader("Cache-Control", "no-cache, no-store, no-transform");
-        res.setHeader("X-Accel-Buffering", "no");
-        return streams.resume(user, taskId);
+    @GetMapping("/runs/{taskId}/events")
+    public ApiResult<List<java.util.Map<String,Object>>> events(@PathVariable String taskId, HttpServletRequest req) {
+        return ApiResult.ok(streams.events(auth.requireService(req),taskId));
+    }
+
+    private static final class HttpStream implements AgentStreamService.Events {
+        final SseEmitter emitter = new SseEmitter(55_000L);
+        public void send(String type, Object data) {
+            try { emitter.send(SseEmitter.event().name(type).data(data)); }
+            catch (java.io.IOException | IllegalStateException ignored) {}
+        }
+        public void complete() { emitter.complete(); }
+        public void onDisconnect(Runnable action) {
+            emitter.onCompletion(action);
+            emitter.onTimeout(action);
+            emitter.onError(e -> action.run());
+        }
     }
 }

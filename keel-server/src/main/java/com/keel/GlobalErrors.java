@@ -16,7 +16,7 @@ public class GlobalErrors {
 
     public static class UnauthorizedException extends RuntimeException {
         public UnauthorizedException() {
-            super("登录已失效，请重新登录");
+            super("服务凭证无效");
         }
     }
 

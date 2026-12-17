@@ -1,299 +1,189 @@
 package com.keel;
 
-import com.keel.memory.DefaultMemoryEngine;
-
-import com.keel.AuthGuard.AuthUser;
-import com.keel.LlmClient.LlmReply;
-import com.keel.ServerlessRegistryService.AgentRecord;
-import com.keel.ServerlessRegistryService.McpRecord;
-import com.keel.ServerlessRegistryService.StoredSession;
-import com.keel.ServerlessRegistryService.ToolSchemaView;
-import com.keel.protocol.*;
-import com.keel.sdk.*;
-import com.keel.sdk.AgentMessage.ToolCall;
-import com.keel.sdk.MemoryContextEngine.ContextSlice;
-import com.keel.sdk.MemoryContextEngine.MemoryProposal;
-import com.keel.sdk.MemoryContextEngine.TurnRecord;
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import io.grpc.StatusRuntimeException;
+import com.keel.ReleaseController.Manifest;
+import com.keel.ServerlessRegistryService.AgentRecord;
+import com.keel.api.*;
+import com.keel.api.MemoryContextEngine.*;
+import com.keel.hook.*;
+import com.keel.memory.DefaultMemoryEngine;
+import com.keel.runtime.AgentLoop;
+import com.keel.runtime.AgentLoop.*;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
-import org.springframework.beans.factory.annotation.Value;
 import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.TimeoutException;
-import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
-/**
- * Domain-agnostic Serverless Agent execution loop hosting white-box {@code messages},
- * Worker lifecycle callbacks, MCP/tool dispatch with {@code agentId} governance,
- * and {@link MemoryContextEngine} lifecycle integration.
- */
 @Service
-public class HostedAgentExecutionEngine {
-    public record HostedExecutionResult(String answer, List<Map<String, Object>> sources, Runnable persist) {}
+record HostedAgentExecutionEngine(ServerlessRegistryService registry, MemoryContextEngine memory,
+                                  JdbcTemplate db, ObjectMapper mapper, HookFinder finder,
+                                  LlmClient model, SandboxProvider sandbox,
+                                  @Value("${keel.max-input-bytes}") int inputLimit) {
+    record HostedExecutionResult(String answer, Runnable persist) {}
 
-    private final int inputLimit;
-    private final ServerlessRegistryService registry;
-    private final MemoryContextEngine memory;
-    private final LlmClient llm;
-    private final ObjectMapper mapper;
+    HostedExecutionResult execute(String userId, AgentRecord agent, String sessionId, String requestId,
+                                  String question, long deadline, Telemetry.Run trace,
+                                  Consumer<String> progress) throws Exception {
+        String scope = ServerlessRegistryService.computeScope(userId, agent.agentId());
+        var release = db.queryForMap("""
+                SELECT department_id,manifest FROM t_keel_release WHERE release_id=? AND status='READY'
+                """,agent.releaseId());
+        var manifest = mapper.readValue((String)release.get("manifest"), Manifest.class);
+        if (!agent.agentId().equals(manifest.agentId())) throw new GlobalErrors.ForbiddenException();
+        var context = ExecutionContext.newBuilder().setRunId(trace.id).setTraceId(trace.traceId)
+                .setRequestId(requestId).setUserId(userId).setAgentId(agent.agentId())
+                .setDepartmentId((String)release.get("department_id")).setSessionId(sessionId)
+                .setReleaseId(agent.releaseId()).setServiceVersion(Objects.toString(manifest.serviceVersion(),"")).build();
 
-    public HostedAgentExecutionEngine(
-            ServerlessRegistryService registry,
-            MemoryContextEngine memory,
-            LlmClient llm,
-            @Value("${keel.max-input-bytes}") int inputLimit, ObjectMapper mapper
-    ) {
-        this.registry = registry;
-        this.memory = memory;
-        this.llm = llm;
-        this.mapper = mapper;
-        this.inputLimit = inputLimit;
-    }
-
-    public HostedExecutionResult execute(
-            AuthUser user,
-            AgentRecord agent,
-            String conversationId,
-            String requestId,
-            String question,
-            Map<String, String> attributes,
-            long deadlineMs,
-            BooleanSupplier cancelled,
-            Consumer<String> progressConsumer
-    ) throws Exception {
-        checkNotCancelled(cancelled);
-        Map<String, String> cleanAttrs = Map.copyOf(attributes);
-        String scopeAttr = cleanAttrs.getOrDefault("scopeKey", "");
-        String scope = ServerlessRegistryService.computeScope(user.userId(), agent.agentId(), scopeAttr);
-        String attrLabel = scopeAttr.isEmpty() ? "纯对话" : cleanAttrs.getOrDefault("scopeLabel", scopeAttr);
-        String scopeLabel = agent.name() + " · " + user.username() + " · " + attrLabel;
-
-        progressConsumer.accept("understand");
-        ContextSlice slice = memory.load(scope, conversationId, 10_000, 6);
-        checkNotCancelled(cancelled);
-
-        StoredSession storedSession = registry.loadSession(conversationId, agent.agentId());
-        long version = storedSession == null ? -1 : storedSession.version();
-        if (storedSession != null && !scope.equals(storedSession.scope())) storedSession = null;
-        List<AgentMessage> initialMessages = new ArrayList<>();
-        if (agent.systemPrompt() != null && !agent.systemPrompt().isBlank()) {
-            initialMessages.add(AgentMessage.system(agent.systemPrompt()));
+        var providers = new HashMap<String,String>();
+        var tools = new ArrayList<ToolDescriptor>();
+        for (var tool : manifest.tools()) {
+            if (tool.mcpCode() != null && !registry.isAgentMcpGrantedAndEnabled(agent.agentId(), tool.mcpCode())) continue;
+            providers.put(tool.name(),tool.mcpCode());
+            tools.add(tool.descriptor());
         }
-        if (storedSession != null && storedSession.proactiveDirty()) {
-            for (AgentMessage m : storedSession.messages()) {
-                if (m.role() != AgentMessage.Role.SYSTEM) {
-                    initialMessages.add(m);
+        if (manifest.config().sandboxShell()) tools.add(SandboxProvider.SHELL);
+        if (agent.enableMemoryProposals()) tools.add(DefaultMemoryEngine.PROPOSE_TOOL_DESCRIPTOR);
+
+        try (var hooks = finder.find(manifest, context, providers.keySet(), deadline, trace)) {
+            var services = new Services() {
+                public HookReply invoke(HookRequest input, int step) throws Exception {
+                    return hooks.invoke(context.toBuilder().setStep(step).build(), input, deadline, trace);
                 }
-            }
-        } else {
-            for (var turn : slice.history()) {
-                initialMessages.add(AgentMessage.user(turn.question()));
-                initialMessages.add(AgentMessage.assistant(turn.answer()));
-            }
-        }
-        initialMessages.add(AgentMessage.user(question));
 
-        Map<String, String> initialArtifacts = storedSession != null && storedSession.proactiveDirty()
-                ? new LinkedHashMap<>(storedSession.artifacts()) : new LinkedHashMap<>();
-        var call = HookRequest.newBuilder().setAgentId(agent.agentId()).setUserId(user.userId())
-                .setConversationId(conversationId).setRequestId(requestId).setQuestion(question)
-                .putAllAttributes(cleanAttrs).build();
-        var session = new Run(agent, call, deadlineMs, cancelled,
-                new MutableMessageBuffer(initialMessages, initialArtifacts));
-        var start = session.hook(HookPhase.ON_SESSION_START, call.toBuilder().putAllFacts(slice.confirmedFacts()));
-        var facts = start.getCustomMemory() ? start.getFactsMap() : slice.confirmedFacts();
-        if (!facts.isEmpty()) {
-            session.buffer.appendSystem("[长期记忆 v" + slice.revision() + "]\n" + mapper.writeValueAsString(facts));
-        }
-
-        var tools = new LinkedHashMap<String, ToolDescriptor>();
-        var providers = new HashMap<String, McpRecord>();
-        for (var tool : agent.tools()) register(tools, toDescriptor(tool));
-        for (var provider : registry.resolveGrantedActiveMcps(agent.agentId())) {
-            for (var tool : provider.tools()) {
-                register(tools, toDescriptor(tool));
-                providers.put(tool.name(), provider);
-            }
-        }
-        if (agent.enableMemoryProposals()) register(tools, DefaultMemoryEngine.PROPOSE_TOOL_DESCRIPTOR);
-
-        int steps = Math.min(32, Math.max(1, agent.maxToolSteps()));
-        int calls = 0;
-        MemoryProposal pending = null;
-        String answer = "";
-        for (int step = 0; step < steps; step++) {
-            var current = call.toBuilder().setStep(step).build();
-            var before = session.hook(HookPhase.BEFORE_MODEL, current.toBuilder());
-            var decision = before.hasDecision() ? ProtoMapper.fromProto(before.getDecision())
-                    : session.infer(current, before, List.copyOf(tools.values()));
-            if (decision.toolCalls().isEmpty()) {
-                answer = decision.content();
-                break;
-            }
-            if (step + 1 == steps) {
-                answer = decision.content().isBlank() ? session.infer(current, before, List.of()).content() : decision.content();
-                break;
-            }
-
-            progressConsumer.accept("retrieve");
-            session.buffer.append(decision);
-            for (ToolCall tc : decision.toolCalls()) {
-                if (++calls > 64) throw new IllegalArgumentException("工具调用次数超限");
-                ExecuteToolReply result;
-                if (agent.enableMemoryProposals() && DefaultMemoryEngine.PROPOSE_TOOL_NAME.equals(tc.name())) {
-                    var candidate = parseProposal(tc.argumentsJson());
-                    if (candidate != null && question.contains(candidate.key()) && question.contains(candidate.value())) {
-                        pending = candidate;
-                        result = ExecuteToolReply.newBuilder().setContent("记忆提案待确认，尚未写入。").build();
-                    } else result = error("记忆提案必须来自当前问题原文");
-                } else if (!tools.containsKey(tc.name())) {
-                    result = error("未授权或未定义的工具");
-                } else {
-                    result = session.tool(tc, providers.get(tc.name()), user.token());
+                public Recall recall(boolean skipFacts) {
+                    long since = System.nanoTime();
+                    progress.accept("understand");
+                    var messages = new ArrayList<AgentMessage>();
+                    if (agent.systemPrompt() != null && !agent.systemPrompt().isBlank())
+                        messages.add(AgentMessage.system(agent.systemPrompt()));
+                    var slice = skipFacts ? null : memory.load(scope, sessionId, 10_000, 6);
+                    var history = skipFacts ? memory.history(scope, sessionId, 6) : slice.history();
+                    for (var turn : history) {
+                        messages.add(AgentMessage.user(turn.question()));
+                        messages.add(AgentMessage.assistant(turn.answer()));
+                    }
+                    trace.timed("HISTORY_LOADED", since);
+                    return new Recall(messages, skipFacts ? Map.of() : slice.confirmedFacts(), skipFacts ? 0 : slice.dropped());
                 }
-                session.buffer.append(AgentMessage.toolResult(tc.id(), tc.name(), result.getContent()));
-                session.hook(HookPhase.AFTER_TOOL, current.toBuilder().setToolName(tc.name())
-                        .setToolContent(result.getContent()).setToolError(result.getIsError()));
-            }
+
+                public void contextBuilt(long since) { trace.timed("CONTEXT_BUILT", since); }
+
+                public void step(int index) {
+                    trace.step(index);
+                    progress.accept("reason");
+                }
+
+                public ModelResult infer(List<AgentMessage> input, List<ToolDescriptor> offered) throws Exception {
+                    if (!model.configured()) throw new GlobalErrors.BizException("默认模型未配置");
+                    long remaining = deadline - System.currentTimeMillis();
+                    if (remaining <= 0) throw new TimeoutException();
+                    trace.modelStarted();
+                    try {
+                        var reply = model.complete(input, offered, Duration.ofMillis(Math.min(30_000, remaining)));
+                        var result = ModelResult.newBuilder().setContent(Objects.toString(reply.content(), ""))
+                                .setUsage(Usage.newBuilder().setInputTokens(reply.inputTokens()).setOutputTokens(reply.outputTokens()));
+                        for (var c : reply.toolCalls()) result.addToolCalls(Call.newBuilder().setId(c.id())
+                                .setName(c.name()).setArgumentsJson(c.argumentsJson()));
+                        return result.build();
+                    } catch (Exception ex) {
+                        trace.event("MODEL_FAILED");
+                        throw ex;
+                    }
+                }
+
+                public void modelFinished(ModelResult result, boolean custom) {
+                    trace.modelFinished(custom ? "department" : "default", result.hasUsage() ? result.getUsage().getInputTokens() : -1,
+                            result.hasUsage() ? result.getUsage().getOutputTokens() : -1);
+                }
+
+                public void authorize(Call call, String originalName) throws Exception {
+                    String name = call.getName();
+                    var tool = tools.stream().filter(t -> t.name().equals(name)).findFirst();
+                    boolean downgrade = SandboxProvider.SHELL.name().equals(originalName) && !originalName.equals(name);
+                    String provider = providers.get(name);
+                    if (downgrade || tool.isEmpty() || provider != null && !registry.permitsMcpTool(agent.agentId(), provider, name)) {
+                        trace.event("TOOL_DENIED");
+                        throw new GlobalErrors.BizException("工具未授权");
+                    }
+                    try {
+                        ToolSchema.arguments(mapper, mapper.readTree(tool.get().parametersJsonSchema()), call.getArgumentsJson());
+                    } catch (Exception invalid) {
+                        trace.event("TOOL_INVALID", name);
+                        throw new GlobalErrors.BizException("工具参数无效");
+                    }
+                }
+
+                public ToolResult execute(Call call, int step) throws Exception {
+                    String name = call.getName();
+                    if (!Boolean.TRUE.equals(db.queryForObject("""
+                            SELECT EXISTS(SELECT 1 FROM t_keel_run r JOIN t_keel_agent a ON r.agent_id=a.agent_id
+                            WHERE r.id=? AND r.status='RUNNING' AND r.deadline_at>clock_timestamp()
+                            AND a.status='ENABLED' AND a.release_id IS NOT NULL)
+                            """,Boolean.class,trace.id))) throw new GlobalErrors.BizException("运行已终止");
+                    authorize(call, name);
+                    progress.accept("tool");
+                    trace.event("TOOL_STARTED", name);
+                    try {
+                        ToolResult result;
+                        if (SandboxProvider.SHELL.name().equals(name)) {
+                            String script = mapper.readTree(call.getArgumentsJson()).get("script").asText();
+                            result = new ToolResult(isolated(script, deadline, trace), null);
+                        } else if (DefaultMemoryEngine.PROPOSE_TOOL_NAME.equals(name)) {
+                            var p = mapper.readValue(call.getArgumentsJson(), MemoryProposal.class);
+                            if (p.key().isBlank() || p.value().isBlank() || !question.contains(p.key()) || !question.contains(p.value()))
+                                throw new GlobalErrors.BizException("记忆提案需要来自当前问题");
+                            result = new ToolResult("记忆提案待确认，尚未写入。", p);
+                        } else {
+                            var reply = invoke(HookRequest.newBuilder().setExecuteTool(call).build(), step);
+                            result = new ToolResult(reply.getToolResult(), null);
+                        }
+                        trace.event("TOOL_FINISHED", name);
+                        return result;
+                    } catch (Exception e) {
+                        trace.event("TOOL_FAILED", name);
+                        throw e;
+                    }
+                }
+            };
+
+            var loop = new AgentLoop(services, mapper, tools, hooks.stages(), question,
+                    agent.enableMemoryProposals(), inputLimit, deadline);
+            var output = loop.run(agent.maxToolSteps());
+            var turn = new TurnRecord(scope, sessionId, requestId, question, output.answer(), output.bytes(),
+                    output.dropped(), output.calls(), output.proposal());
+            return new HostedExecutionResult(output.answer(), () -> {
+                registry.saveSession(sessionId, agent, userId, scope, output.messages());
+                memory.commit(turn);
+            });
         }
-        if (answer.isBlank()) throw new IllegalStateException("模型没有返回有效回答");
-        progressConsumer.accept("answer");
-        session.buffer.append(AgentMessage.assistant(answer));
-        var finish = call.toBuilder().setToolContent(answer);
-        if (pending != null) finish.setProposal(MemoryCandidate.newBuilder().setKey(pending.key()).setValue(pending.value()));
-        var end = session.hook(HookPhase.ON_FINISH, finish);
-        if (!agent.enableMemoryProposals()) pending = null;
-        else if (end.getCustomMemory()) pending = end.hasProposal()
-                ? new MemoryProposal(end.getProposal().getKey(), end.getProposal().getValue()) : null;
-        var record = new TurnRecord(scope, conversationId, requestId, question, answer,
-                session.bytes, slice.dropped() + session.dropped, calls, pending);
-        return new HostedExecutionResult(answer, parseSources(session.buffer.artifact("sources")), () -> {
-            registry.saveSession(conversationId, agent.agentId(), user.userId(), scope, scopeLabel, version,
-                    session.buffer.snapshot(), session.buffer.artifacts(), session.logs);
-            memory.commit(record);
-        });
     }
 
-    private static void register(Map<String, ToolDescriptor> tools, ToolDescriptor tool) {
-        if (tools.putIfAbsent(tool.getName(), tool) != null)
-            throw new IllegalArgumentException("重复的工具名 " + tool.getName());
-    }
-
-    private static ExecuteToolReply error(String text) {
-        return ExecuteToolReply.newBuilder().setContent(text).setIsError(true).build();
-    }
-
-    private final class Run {
-        final AgentRecord agent;
-        final HookRequest call;
-        final long deadline;
-        final BooleanSupplier cancelled;
-        final List<String> logs = new ArrayList<>();
-        MutableMessageBuffer buffer;
-        int bytes;
-        int dropped;
-
-        Run(AgentRecord agent, HookRequest call, long deadline, BooleanSupplier cancelled, MutableMessageBuffer buffer) {
-            this.agent = agent;
-            this.call = call;
-            this.deadline = deadline;
-            this.cancelled = cancelled;
-            this.buffer = buffer;
+    private String isolated(String script, long deadline, Telemetry.Run trace) throws Exception {
+        trace.event("SANDBOX_REQUESTED");
+        SandboxProvider.Lease lease;
+        try {
+            lease = sandbox.acquire(deadline);
+        } catch (Exception e) {
+            trace.event("SANDBOX_UNAVAILABLE");
+            throw e;
         }
-
-        Duration time() throws InterruptedException, TimeoutException {
-            checkNotCancelled(cancelled);
-            return remaining(deadline);
-        }
-
-        HookReply hook(HookPhase phase, HookRequest.Builder request) throws Exception {
-            var reply = registry.invokeHook(agent.workerId(), request.setPhase(phase)
-                    .addAllMessages(ProtoMapper.toProtoList(buffer.snapshot())).putAllArtifacts(buffer.artifacts())
-                    .build(), time());
-            buffer = new MutableMessageBuffer(ProtoMapper.fromProtoList(reply.getMessagesList()), reply.getArtifactsMap());
-            for (var log : reply.getMutationLogsList()) logs.add(phase.name() + ": " + log);
-            return reply;
-        }
-
-        AgentMessage infer(HookRequest step, HookReply before, List<ToolDescriptor> tools) throws Exception {
-            var messages = before.getModelInputCount() == 0 ? buffer.snapshot() : ProtoMapper.fromProtoList(before.getModelInputList());
-            var input = ModelInput.fit(mapper, messages, tools, inputLimit);
-            bytes += input.bytes();
-            dropped += messages.size() - input.messages().size();
-            AgentMessage output;
-            if (before.getWorkerModel()) {
-                var response = registry.invokeHook(agent.workerId(), step.toBuilder().setPhase(HookPhase.MODEL)
-                        .addAllMessages(ProtoMapper.toProtoList(input.messages())).addAllTools(tools).build(), time());
-                output = ProtoMapper.fromProto(response.getDecision());
-            } else {
-                LlmReply reply = llm.complete(input.messages(), tools, time());
-                output = AgentMessage.assistantToolCalls(reply.content(), reply.toolCalls());
-            }
-            var after = registry.invokeHook(agent.workerId(), step.toBuilder().setPhase(HookPhase.AFTER_MODEL)
-                    .setDecision(ProtoMapper.toProto(output)).build(), time());
-            return after.hasDecision() ? ProtoMapper.fromProto(after.getDecision()) : output;
-        }
-
-        ExecuteToolReply tool(ToolCall tc, McpRecord provider, String credential) throws Exception {
-            String code = provider == null ? "" : provider.mcpCode();
-            if (provider != null && !registry.isAgentMcpGrantedAndEnabled(agent.agentId(), code))
-                return error("工具订阅已被撤销");
-            var request = ExecuteToolRequest.newBuilder().setAgentId(agent.agentId()).setMcpCode(code)
-                    .setToolName(tc.name()).setArgumentsJson(tc.argumentsJson()).setUserId(call.getUserId())
-                    .setUserToken(credential).setConversationId(call.getConversationId())
-                    .setRequestId(call.getRequestId()).putAllAttributes(call.getAttributesMap()).build();
+        try {
+            trace.event("SANDBOX_ACQUIRED");
+            trace.event("SANDBOX_EXECUTING");
+            return lease.run(script);
+        } finally {
             try {
-                return registry.executeTool(provider == null ? agent.workerId() : provider.workerId(), request, time());
-            } catch (StatusRuntimeException ex) {
-                return error("工具调用失败 " + ex.getStatus().getCode());
+                lease.close();
+            } catch (Exception e) {
+                trace.event("SANDBOX_RELEASE_FAILED");
+                throw e;
             }
+            trace.event("SANDBOX_RELEASED");
         }
-    }
-
-    private List<Map<String, Object>> parseSources(String raw) {
-        if (raw == null || raw.isBlank()) return List.of();
-        try {
-            return mapper.readValue(raw, new TypeReference<>() {});
-        } catch (Exception ex) {
-            return List.of();
-        }
-    }
-
-    private MemoryProposal parseProposal(String rawArgs) {
-        if (rawArgs == null || rawArgs.isBlank()) return null;
-        try {
-            JsonNode node = mapper.readTree(rawArgs);
-            String key = node.path("key").asText("").trim();
-            String value = node.path("value").asText("").trim();
-            if (key.isEmpty() || value.isEmpty()) return null;
-            return new MemoryProposal(key, value);
-        } catch (Exception ex) {
-            return null;
-        }
-    }
-
-    private static ToolDescriptor toDescriptor(ToolSchemaView tv) {
-        return ToolDescriptor.newBuilder()
-                .setName(tv.name())
-                .setDescription(tv.description() == null ? "" : tv.description())
-                .setParametersJsonSchema(tv.parametersJsonSchema() == null ? "" : tv.parametersJsonSchema())
-                .build();
-    }
-
-    private static void checkNotCancelled(BooleanSupplier cancelled) throws InterruptedException {
-        if (cancelled.getAsBoolean() || Thread.currentThread().isInterrupted()) {
-            throw new InterruptedException("Task cancelled");
-        }
-    }
-
-    private static Duration remaining(long deadlineMs) throws TimeoutException {
-        long left = deadlineMs - System.currentTimeMillis();
-        if (left <= 0) throw new TimeoutException("Deadline exceeded");
-        return Duration.ofMillis(Math.min(left, 30_000L));
     }
 }

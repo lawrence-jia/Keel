@@ -1,10 +1,19 @@
 package com.keel;
 
+import com.keel.runtime.ModelBudget;
+
 import com.keel.memory.MemoryStore;
+import com.keel.client.*;
+import com.keel.hook.*;
+import com.keel.runtime.HookContract;
+import io.grpc.StatusRuntimeException;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicInteger;
+import static com.keel.hook.Action.*;
 import com.keel.LlmClient.LlmReply;
-import com.keel.sdk.*;
-import com.keel.sdk.AgentMessage.Role;
-import com.keel.sdk.AgentMessage.ToolCall;
+import com.keel.api.*;
+import com.keel.api.AgentMessage.Role;
+import com.keel.api.AgentMessage.ToolCall;
 import org.junit.jupiter.api.*;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -16,72 +25,142 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 
-import java.io.IOException;
-import java.net.ServerSocket;
+import java.sql.DriverManager;
+import java.sql.SQLException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
-import java.nio.charset.StandardCharsets;
-import java.time.Duration;
 import java.util.*;
-import java.util.concurrent.CopyOnWriteArrayList;
+
 
 import static org.junit.jupiter.api.Assertions.*;
 
+@org.springframework.test.annotation.DirtiesContext
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 class KeelApplicationTest {
-    static final String OTHER_SECRET = UUID.randomUUID().toString();
-    static final String WORKER_SECRET = "abcdef0123456789abcdef0123456789";
-    static final Map<String, String> TOKENS = Map.of("tok-admin", "u-admin", "tok-user", "u-normal");
-    static int workerHostPort;
+    static final String ADMIN = UUID.randomUUID().toString();
+    static final String CALLBACK = UUID.randomUUID().toString();
+    @Autowired Telemetry telemetry;
+    @Autowired io.grpc.Server rpc;
+    @Autowired com.fasterxml.jackson.databind.ObjectMapper json;
+    private HookService department;
+    static final List<HookRequest> callbacks = new CopyOnWriteArrayList<>();
+    static volatile java.util.function.Function<HookRequest,HookReply> behavior;
+    static final AtomicInteger acquisitions = new AtomicInteger();
+    static final AtomicInteger releases = new AtomicInteger();
+    static volatile boolean available;
+    static volatile boolean configured;
+
+    private static HookReply dispatch(ExecutionContext ctx, HookRequest.Builder input) {
+        var request = input.setContext(ctx).build();
+        callbacks.add(request);
+        return behavior.apply(request);
+    }
+
+    private static KeelHooks binding(String id, String... names) {
+        var hooks = new ArrayList<Hook<?>>();
+        for (String name : names) {
+            Hook<?> hook = switch (name) {
+                case "onRunStart" -> (OnRunStartHook) (ctx, value) -> dispatch(ctx,HookRequest.newBuilder().setOnRunStart(value));
+                case "beforeRecall" -> (BeforeRecallHook) (ctx, value) -> dispatch(ctx,HookRequest.newBuilder().setBeforeRecall(value));
+                case "afterRecall" -> (AfterRecallHook) (ctx, value) -> dispatch(ctx,HookRequest.newBuilder().setAfterRecall(value));
+                case "buildContext" -> (BuildContextHook) (ctx, value) -> dispatch(ctx,HookRequest.newBuilder().setBuildContext(value));
+                case "beforeLLM" -> (BeforeLLMHook) (ctx, value) -> dispatch(ctx,HookRequest.newBuilder().setBeforeLlm(value));
+                case "afterLLM" -> (AfterLLMHook) (ctx, value) -> dispatch(ctx,HookRequest.newBuilder().setAfterLlm(value));
+                case "beforeTool" -> (BeforeToolHook) (ctx, value) -> dispatch(ctx,HookRequest.newBuilder().setBeforeTool(value));
+                case "executeTool" -> new ExecuteToolHook() {
+                    public String name() { return "lookup"; }
+                    public HookReply execute(ExecutionContext ctx, Call call) {
+                        return dispatch(ctx,HookRequest.newBuilder().setExecuteTool(call));
+                    }
+                };
+                case "afterTool" -> (AfterToolHook) (ctx, value) -> dispatch(ctx,HookRequest.newBuilder().setAfterTool(value));
+                case "onRunFinish" -> (OnRunFinishHook) (ctx, value) -> dispatch(ctx,HookRequest.newBuilder().setOnRunFinish(value));
+                case "beforeMemoryWrite" -> (BeforeMemoryWriteHook) (ctx, value) -> dispatch(ctx,HookRequest.newBuilder().setBeforeMemoryWrite(value));
+                default -> throw new IllegalArgumentException(name);
+            };
+            hooks.add(hook);
+        }
+        return KeelHooks.discover(id,hooks.toArray(Hook[]::new));
+    }
+
+    @AfterEach void stopDepartment() {
+        if (department != null) department.close();
+    }
+
     static final List<List<AgentMessage>> observedLlmInputs = new CopyOnWriteArrayList<>();
 
     @TestConfiguration
     static class TestBeans {
-        @Bean
-        @Primary
-        LlmClient testLlmClient() {
-            return (messages, tools, timeout) -> {
-                observedLlmInputs.add(List.copyOf(messages));
-                boolean hasToolOutput = messages.stream().anyMatch(m -> m.role() == Role.TOOL);
-                boolean hasBizSearch = tools.stream().anyMatch(t -> t.getName().equals("biz_search"));
-                boolean asksPropose = messages.stream()
-                        .anyMatch(m -> m.role() == Role.USER && m.content().contains("请记住币种港元"));
-                boolean alreadyProposed = messages.stream()
-                        .anyMatch(m -> m.role() == Role.TOOL && "propose_memory".equals(m.name()));
+        @Bean BeforeLLMHook localModel() {
+            return new BeforeLLMHook() {
+                public String agentId() { return "agt_local"; }
+                public HookReply execute(ExecutionContext ctx, ModelInput input) {
+                    assertEquals("agt_local",ctx.getAgentId());
+                    return dispatch(ctx,HookRequest.newBuilder().setBeforeLlm(input));
+                }
+            };
+        }
 
-                if (!hasToolOutput && hasBizSearch && !asksPropose) {
-                    return new LlmReply("", List.of(new ToolCall("tc-1", "biz_search", "{\"query\":\"合同规则\"}")));
+        @jakarta.annotation.PreDestroy
+        void cleanup() throws SQLException {
+            executeDdl("DROP SCHEMA " + SCHEMA + " CASCADE");
+        }
+
+        @Bean @Primary SandboxProvider testSandbox() {
+            return deadline -> {
+                acquisitions.incrementAndGet();
+                if (!available) throw new java.io.IOException();
+                return new SandboxProvider.Lease() {
+                    public String run(String script) throws Exception {
+                        return switch (script) {
+                            case "fail" -> throw new java.io.IOException();
+                            case "timeout" -> throw new TimeoutException();
+                            case "wait" -> { Thread.sleep(10000); yield "late"; }
+                            default -> "isolated";
+                        };
+                    }
+                    public void close() { releases.incrementAndGet(); }
+                };
+            };
+        }
+
+        @Bean @Primary LlmClient testLlmClient() {
+            return new LlmClient() {
+                public boolean configured() { return configured; }
+                public LlmReply complete(List<AgentMessage> messages, List<ToolDescriptor> tools, java.time.Duration timeout) {
+                    observedLlmInputs.add(List.copyOf(messages));
+                    if (messages.stream().noneMatch(m -> m.role() == Role.TOOL)
+                            && messages.stream().anyMatch(m -> m.content().equals("请记住币种港元")))
+                        return new LlmReply("", List.of(new ToolCall("tc-prop", "propose_memory",
+                                "{\"key\":\"币种\",\"value\":\"港元\"}")));
+                    return new LlmReply("默认回答", List.of());
                 }
-                if (asksPropose && !alreadyProposed) {
-                    return new LlmReply("", List.of(new ToolCall("tc-prop", "propose_memory",
-                            "{\"key\":\"币种\",\"value\":\"港元\"}")));
-                }
-                if (hasToolOutput) {
-                    String toolTxt = messages.stream()
-                            .filter(m -> m.role() == Role.TOOL)
-                            .reduce((a, b) -> b)
-                            .map(AgentMessage::content)
-                            .orElse("");
-                    return new LlmReply("基于工具结果完成回答：" + toolTxt, List.of());
-                }
-                return new LlmReply("纯对话直接回答", List.of());
             };
         }
     }
 
-    @DynamicPropertySource
-    static void props(DynamicPropertyRegistry reg) throws IOException {
-        try (ServerSocket ss = new ServerSocket(0)) {
-            workerHostPort = ss.getLocalPort();
-        }
+    private static final String DB = "jdbc:postgresql://127.0.0.1:15432/keel";
+    private static final String SCHEMA = "test_" + UUID.randomUUID().toString().replace("-", "");
 
-        reg.add("spring.datasource.url", () -> "jdbc:h2:mem:keeltest;MODE=PostgreSQL;DB_CLOSE_DELAY=-1");
-        reg.add("spring.datasource.username", () -> "sa");
-        reg.add("spring.datasource.password", () -> "");
-        reg.add("keel.worker-port", () -> workerHostPort);
-        reg.add("keel.worker-keys", () -> "demo-biz-worker=" + WORKER_SECRET + ",other-worker=" + OTHER_SECRET);
+    private static void executeDdl(String sql) throws SQLException {
+        try (var connection = DriverManager.getConnection(DB, "keel", "keel_local");
+             var statement = connection.createStatement()) {
+            statement.execute(sql);
+        }
+    }
+
+    @DynamicPropertySource
+    static void props(DynamicPropertyRegistry reg) throws Exception {
+        reg.add("keel.admin-token", () -> ADMIN);
+        executeDdl("CREATE SCHEMA " + SCHEMA);
+        reg.add("spring.datasource.url", () -> DB + "?currentSchema=" + SCHEMA);
+        reg.add("spring.datasource.username", () -> "keel");
+        reg.add("spring.datasource.password", () -> "keel_local");
+        reg.add("KEEL_MASTER_KEY", () -> Base64.getEncoder().encodeToString(new byte[32]));
+        reg.add("keel.deadline-ms", () -> 3000);
+        reg.add("keel.grpc-port", () -> 0);
     }
 
     @LocalServerPort int port;
@@ -93,26 +172,28 @@ class KeelApplicationTest {
 
     @BeforeEach
     void initTables() {
+        telemetry.flush();
+        jdbc.update("DELETE FROM t_keel_credential");
+        jdbc.update("DELETE FROM t_keel_service_access");
         jdbc.update("DELETE FROM t_keel_audit_log");
         jdbc.update("DELETE FROM t_keel_session_messages");
-        jdbc.update("DELETE FROM t_keel_user_agent_grant");
         jdbc.update("DELETE FROM t_keel_agent_mcp_grant");
         jdbc.update("DELETE FROM t_keel_agent");
         jdbc.update("DELETE FROM t_keel_mcp");
         jdbc.update("DELETE FROM t_keel_run");
         jdbc.update("DELETE FROM t_keel_message");
         jdbc.update("DELETE FROM t_keel_session");
-        jdbc.update("DELETE FROM t_keel_user");
         observedLlmInputs.clear();
+        callbacks.clear();
+        acquisitions.set(0);
+        releases.set(0);
+        configured = true;
+        available = false;
+        behavior = req -> pass();
         jdbc.update("DELETE FROM t_keel_memory_turn");
         jdbc.update("DELETE FROM t_keel_memory_change");
         jdbc.update("DELETE FROM t_keel_memory");
-        memory.change(ServerlessRegistryService.computeScope("u-normal", "demo-sdk-agent", "team-99"),
-                new MemoryStore.Change(0L, "默认语言", "中文"));
-
-        TOKENS.forEach((token, id) -> jdbc.update(
-                "INSERT INTO t_keel_user(id, username, role, token_hash) VALUES(?,?,?,?)",
-                id, id, id.equals("u-admin") ? "admin" : "user", LocalDirectory.hash(token)));
+        jdbc.update("INSERT INTO t_keel_service_access VALUES('one',?,true)",ServiceAccess.hash("service-one"));
     }
 
     private String base() {
@@ -145,308 +226,53 @@ class KeelApplicationTest {
         assertTrue(engine.load(scope, "session", 1000, 6).history().isEmpty());
     }
 
-    @Test
-    void serverlessSdkWorkerLifecycleMessagesHooksMcpGovernanceAndMemoryEndToEnd() throws Exception {
-        var health = http.send(HttpRequest.newBuilder(URI.create(base() + "/api/keel/health")).GET().build(),
+    private HttpResponse<String> post(String path, Object body, String token) throws Exception {
+        return http.send(HttpRequest.newBuilder(URI.create(base()+"/api/keel/"+path))
+                .header("Authorization", "Bearer " + token).header("Content-Type","application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(body))).build(),
                 HttpResponse.BodyHandlers.ofString());
-        assertEquals(200, health.statusCode());
-        assertTrue(health.body().contains("\"UP\""));
+    }
 
-        // 2. Auth guards
-        assertEquals(401, http.send(HttpRequest.newBuilder(URI.create(base() + "/api/keel/admin/registry")).GET().build(),
-                HttpResponse.BodyHandlers.ofString()).statusCode());
-        assertEquals(403, http.send(HttpRequest.newBuilder(URI.create(base() + "/api/keel/admin/registry"))
-                .header("Authorization", "tok-user").GET().build(), HttpResponse.BodyHandlers.ofString()).statusCode());
+    private com.fasterxml.jackson.databind.JsonNode post(String path, Object body) throws Exception {
+        var reply = post(path,body,ADMIN);
+        assertEquals(200,reply.statusCode(),reply.body());
+        return json.readTree(reply.body()).get("data");
+    }
 
-        // 3. Spin up real Business Worker using keel-sdk
-        List<String> observedCallerAgents = new CopyOnWriteArrayList<>();
-        AbstractMcpProvider bizMcp = new AbstractMcpProvider() {
-            @Override public String mcpCode() { return "biz.mcp.data"; }
-            @Override public String name() { return "业务资料检索 MCP"; }
-            @Override
-            public void verifyCaller(ToolContext ctx) {
-                super.verifyCaller(ctx);
-                observedCallerAgents.add(ctx.agentId() + "@" + ctx.userId());
-            }
-            @Override
-            public List<AgentTool> tools() {
-                return List.of(new AgentTool() {
-                    @Override public String name() { return "biz_search"; }
-                    @Override public String description() { return "检索业务条款"; }
-                    @Override public String parametersJsonSchema() {
-                        return "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}}}";
-                    }
-                    @Override public String execute(ToolContext ctx, String argumentsJson) {
-                        return "第8条：试用期不收服务费（attr=" + ctx.attribute("scopeKey") + "）";
-                    }
-                });
-            }
-        };
+    private String create() throws Exception {
+        var created = post("agents",Map.of("name","部门助手","departmentId","one"));
+        assertEquals("CREATED",created.get("status").asText());
+        return created.get("agentId").asText();
+    }
 
-        AbstractHostedAgent demoAgent = new AbstractHostedAgent() {
-            @Override public String agentId() { return "demo-sdk-agent"; }
-            @Override public String name() { return "SDK 演示智能体"; }
-            @Override public String description() { return "通过 keel-sdk 注册并操作 messages"; }
-            @Override public String systemPrompt() { return "你是严谨的业务助手"; }
-            @Override public List<McpSubscription> mcpSubscriptions() {
-                return List.of(new McpSubscription("biz.mcp.data", "检索业务资料"));
-            }
-            @Override
-            public List<AgentTool> tools() {
-                return List.of(new AgentTool() {
-                    @Override public String name() { return "echo_note"; }
-                    @Override public String description() { return "备注工具"; }
-                    @Override public String parametersJsonSchema() { return "{\"type\":\"object\",\"properties\":{}}"; }
-                    @Override public String execute(ToolContext ctx, String argumentsJson) { return "note-ok"; }
-                });
-            }
-            @Override
-            public void onSessionStart(AgentTurnContext ctx, MessageOperations messages) {
-                messages.appendSystem("[SDK Hook onSessionStart] 属性范围=" + ctx.attribute("scopeKey", "无"));
-                messages.recordNote("onSessionStart 注入范围约束");
-            }
-            @Override
-            public void beforeModel(AgentTurnContext ctx, MessageOperations messages) {
-                messages.retainLastNonSystem(8);
-                messages.recordNote("beforeModel step=" + ctx.step());
-            }
-            @Override
-            public void afterTool(AgentTurnContext ctx, MessageOperations messages) {
-                if ("biz_search".equals(ctx.toolName())) {
-                    messages.transform(m -> m.role() == Role.TOOL
-                            ? m.withContent("[业务核验证据] " + m.content())
-                            : m);
-                    messages.putArtifact("sources",
-                            "[{\"index\":1,\"docId\":\"d1\",\"docName\":\"测试规则.pdf\",\"fileType\":\"pdf\",\"snippet\":\"试用期不收服务费\"}]");
-                    messages.recordNote("afterTool 改写 TOOL 消息并挂接 sources");
-                }
-            }
-            @Override
-            public void onFinish(AgentTurnContext ctx, MessageOperations messages) {
-                messages.recordNote("onFinish 归档完毕");
-            }
-        };
-
-        try (KeelAgentWorker worker = new KeelAgentWorker(
-                "demo-biz-worker", "127.0.0.1", workerHostPort, WORKER_SECRET,
-                "127.0.0.1", 0, List.of(demoAgent), List.of(bizMcp))) {
-            worker.start();
-            assertTrue(worker.registerNow());
-
-            assertFalse(registry.isAgentMcpGrantedAndEnabled("demo-sdk-agent", "biz.mcp.data"));
-            registry.updateAgentGovernance("demo-sdk-agent", "PUBLIC", List.of(), List.of("biz.mcp.data"), "admin");
-
-            // Verify catalog & registry reflect live worker
-            var catRes = http.send(HttpRequest.newBuilder(URI.create(base() + "/api/keel/agent/catalog"))
-                    .header("Authorization", "tok-user").GET().build(), HttpResponse.BodyHandlers.ofString());
-            assertEquals(200, catRes.statusCode());
-            assertTrue(catRes.body().contains("demo-sdk-agent"));
-            assertTrue(catRes.body().contains("biz.mcp.data"));
-
-            // 4. Ask with attributes -> invokes ON_SESSION_START -> BEFORE_MODEL -> biz_search MCP -> AFTER_TOOL -> ON_FINISH -> RecordTurn
-            var askRes = http.send(HttpRequest.newBuilder(URI.create(base() + "/api/keel/agent/ask"))
-                    .header("Authorization", "tok-user")
-                    .header("Accept", "text/event-stream")
-                    .header("Content-Type", "application/json")
-                    .POST(HttpRequest.BodyPublishers.ofString("""
-                            {
-                              "question": "合同规则怎么规定的？",
-                              "agentId": "demo-sdk-agent",
-                              "attributes": {"scopeKey": "team-99"},
-                              "requestId": "sdk-req-1"
-                            }
-                            """))
-                    .build(), HttpResponse.BodyHandlers.ofString());
-            assertEquals(200, askRes.statusCode());
-            assertTrue(askRes.body().contains("测试规则.pdf"));
-            assertTrue(askRes.body().contains("[业务核验证据] 第8条：试用期不收服务费（attr=team-99）"));
-            assertEquals(List.of("demo-sdk-agent@u-normal"), observedCallerAgents);
-
-            // Verify confirmed facts + SDK hook system message actually reached the LLM
-            assertTrue(observedLlmInputs.get(0).stream()
-                    .anyMatch(m -> m.role() == Role.SYSTEM && m.content().contains("默认语言")));
-            assertTrue(observedLlmInputs.get(0).stream()
-                    .anyMatch(m -> m.role() == Role.SYSTEM && m.content().contains("属性范围=team-99")));
-            assertEquals(1, memory.listRuns(null, 10).size());
-
-            // 5. Inspect white-box session messages via admin endpoint
-            String convId = jdbc.queryForObject("SELECT conversation_id FROM t_keel_session WHERE user_id='u-normal'", String.class);
-            var traceRes = http.send(HttpRequest.newBuilder(URI.create(base() + "/api/keel/admin/sessions/" + convId + "/messages"))
-                    .header("Authorization", "tok-admin").GET().build(), HttpResponse.BodyHandlers.ofString());
-            assertEquals(200, traceRes.statusCode());
-            assertTrue(traceRes.body().contains("onSessionStart 注入范围约束"));
-            assertTrue(traceRes.body().contains("afterTool 改写 TOOL 消息"));
-
-            // 6. Business backend proactively mutates Agent's messages via SDK, and proposes memory in next turn
-            var mutated = worker.mutateSessionMessages(convId, "demo-sdk-agent", "注入工单上下文",
-                    ops -> ops.append(AgentMessage.user("工单补丁：高优通道")));
-            assertTrue(mutated.stream().anyMatch(m -> m.content().contains("工单补丁：高优通道")));
-
-            var proposeAsk = http.send(HttpRequest.newBuilder(URI.create(base() + "/api/keel/agent/ask"))
-                    .header("Authorization", "tok-user")
-                    .header("Content-Type", "application/json")
-                    .POST(HttpRequest.BodyPublishers.ofString("""
-                            {
-                              "question": "请记住币种港元",
-                              "agentId": "demo-sdk-agent",
-                              "conversationId": "%s",
-                              "attributes": {"scopeKey": "team-99"},
-                              "requestId": "sdk-req-2"
-                            }
-                            """.formatted(convId)))
-                    .build(), HttpResponse.BodyHandlers.ofString());
-            assertEquals(200, proposeAsk.statusCode());
-            assertTrue(observedLlmInputs.get(observedLlmInputs.size() - 1).stream()
-                    .anyMatch(m -> m.content().contains("工单补丁：高优通道")));
-            var run = memory.listRuns(null, 1).get(0);
-            assertEquals("港元", run.result().proposal().value());
-            var confirmation = new MemoryStore.Confirmation(convId, run.requestId());
-            assertEquals("港元", memory.confirm(run.scope(), confirmation).facts().get("币种"));
-            assertThrows(MemoryStore.Conflict.class, () -> memory.confirm(run.scope(), confirmation));
-
-            worker.mutateSessionMessages(convId, "demo-sdk-agent", "限定在原范围",
-                    ops -> ops.append(AgentMessage.user("仅限原范围的补丁")));
-            observedLlmInputs.clear();
-            var switched = http.send(HttpRequest.newBuilder(URI.create(base() + "/api/keel/agent/ask"))
-                    .header("Authorization", "tok-user")
-                    .header("Content-Type", "application/json")
-                    .POST(HttpRequest.BodyPublishers.ofString("""
-                            {"question":"另一份合同","agentId":"demo-sdk-agent","conversationId":"%s",
-                             "attributes":{"scopeKey":"team-100"},"requestId":"sdk-req-3"}
-                            """.formatted(convId)))
-                    .build(), HttpResponse.BodyHandlers.ofString());
-            assertTrue(switched.body().contains("SUCCESS"));
-            assertFalse(observedLlmInputs.isEmpty());
-            assertTrue(observedLlmInputs.stream().flatMap(List::stream).noneMatch(m ->
-                    m.content() != null && (m.content().contains("仅限原范围的补丁") || m.content().contains("港元"))));
-
-            // 7. Revoke MCP subscription via Governance API -> activeMcps immediately cleared & MCP tool blocked
-            var revokeRes = http.send(HttpRequest.newBuilder(URI.create(base() + "/api/keel/admin/agents/demo-sdk-agent/governance"))
-                    .header("Authorization", "tok-admin")
-                    .header("Content-Type", "application/json")
-                    .PUT(HttpRequest.BodyPublishers.ofString("""
-                            {"accessMode":"PUBLIC","authorizedUserIds":[],"grantedMcps":[]}
-                            """))
-                    .build(), HttpResponse.BodyHandlers.ofString());
-            assertEquals(200, revokeRes.statusCode());
-            assertTrue(revokeRes.body().contains("REVOKE_AGENT_MCP"));
-            assertTrue(revokeRes.body().contains("BIZ_MUTATE_MESSAGES"));
-
-            var catAfterRevoke = http.send(HttpRequest.newBuilder(URI.create(base() + "/api/keel/agent/catalog"))
-                    .header("Authorization", "tok-user").GET().build(), HttpResponse.BodyHandlers.ofString());
-            assertTrue(catAfterRevoke.body().contains("\"activeMcps\":[]"));
-
-            // Existing online memory PUT & 409 check still works cleanly
-            memory.change("web-test", new MemoryStore.Change(0L, "预算", "30万"));
-            var putConflict = http.send(HttpRequest.newBuilder(URI.create(base() + "/api/keel/admin/memory"))
-                    .header("Authorization", "tok-admin")
-                    .header("Content-Type", "application/json")
-                    .PUT(HttpRequest.BodyPublishers.ofString(
-                            "{\"scope\":\"web-test\",\"expected\":0,\"key\":\"预算\",\"value\":\"50万\"}"))
-                    .build(), HttpResponse.BodyHandlers.ofString());
-            assertEquals(409, putConflict.statusCode());
+    private String query(String id, String session, String question) {
+        try (var client = com.keel.client.KeelClient.local(rpc.getPort(),ADMIN)) {
+            var events = client.query("u-admin",id,session,question);
+            var output = new StringBuilder();
+            events.forEachRemaining(e -> output.append(e.getType()).append(e.getDataJson()));
+            assertTrue(output.toString().contains("SUCCESS"), output.toString());
+            return output.toString();
         }
     }
 
-    private KeelAgentWorker worker(String id, String secret, AbstractHostedAgent... definitions) throws IOException {
-        var worker = new KeelAgentWorker(id, "127.0.0.1", workerHostPort, secret,
-                "127.0.0.1", 0, List.of(definitions), List.of());
-        worker.start();
-        assertTrue(worker.registerNow());
-        return worker;
-    }
-
-    private HttpResponse<String> ask(String id, String requestId, String question) throws Exception {
-        return ask(id, requestId, question, "{}");
-    }
-
-    private HttpResponse<String> ask(String id, String requestId, String question, String attributes) throws Exception {
-        return http.send(HttpRequest.newBuilder(URI.create(base() + "/api/keel/agent/ask"))
-                .header("Authorization", "Bearer tok-user").header("Content-Type", "application/json")
-                .POST(HttpRequest.BodyPublishers.ofString("""
-                        {"agentId":"%s","requestId":"%s","question":"%s","attributes":%s}
-                        """.formatted(id, requestId, question, attributes))).build(), HttpResponse.BodyHandlers.ofString());
-    }
-
-    private static class PlainAgent extends AbstractHostedAgent {
-        public String agentId() { return "plain"; }
-        public String name() { return agentId(); }
-        public String systemPrompt() { return "平台默认"; }
-    }
+    @Autowired CredentialStore credentials;
 
     @Test
-    void independentPoliciesAndWorkerOwnership() throws Exception {
-        var custom = new PlainAgent() {
-            public String agentId() { return "custom"; }
-            public MemoryPolicy memory() {
-                return new MemoryPolicy() {
-                    public Map<String, String> recall(AgentTurnContext ctx, Map<String, String> facts) {
-                        return Map.of("偏好", "使用表格");
-                    }
-                    public Optional<MemoryContextEngine.MemoryProposal> propose(AgentTurnContext ctx,
-                            List<AgentMessage> messages, Optional<MemoryContextEngine.MemoryProposal> candidate) {
-                        return Optional.of(new MemoryContextEngine.MemoryProposal("版本", "甲"));
-                    }
-                };
-            }
-            public List<Skill> skills() {
-                return List.of((ctx, messages) -> messages.appendSystem("核对版本"));
-            }
-            public List<AgentMessage> context(AgentTurnContext ctx, List<AgentMessage> messages) {
-                return messages.stream().filter(m -> !m.content().equals("平台默认")).toList();
-            }
-            public Optional<AgentModel> model() {
-                return Optional.of((ctx, input, tools) -> {
-                    String combined = input.toString();
-                    return AgentMessage.assistant(combined.contains("使用表格") && combined.contains("核对版本")
-                            && !combined.contains("平台默认") ? "业务模型" : "组装错误");
-                });
-            }
-            public AgentMessage afterModel(AgentTurnContext ctx, AgentMessage answer) {
-                return answer.withContent(answer.content() + "已校验");
-            }
-            public Optional<AgentMessage> nextStep(AgentTurnContext ctx, List<AgentMessage> messages) {
-                return ctx.question().equals("跳过推理") ? Optional.of(AgentMessage.assistant("直接完成")) : Optional.empty();
-            }
-        };
-        var contextOnly = new PlainAgent() {
-            public String agentId() { return "context-only"; }
-            public List<AgentMessage> context(AgentTurnContext ctx, List<AgentMessage> messages) {
-                return List.of(AgentMessage.user("只替换了上下文"));
-            }
-        };
-        try (var a = worker("demo-biz-worker", WORKER_SECRET, new PlainAgent(), contextOnly);
-             var b = worker("other-worker", OTHER_SECRET, custom)) {
-            assertTrue(ask("custom", "mine", "版本甲").body().contains("业务模型已校验"));
-            assertEquals(409, ask("custom", "mine", "版本甲", "{\"mode\":\"other\"}").statusCode());
-            var record = memory.listRuns(null, 1).get(0);
-            assertEquals("甲", record.result().proposal().value());
-            assertTrue(ask("custom", "bypass", "跳过推理").body().contains("直接完成"));
-            assertTrue(observedLlmInputs.isEmpty());
-            assertTrue(ask("context-only", "single", "问题").body().contains("纯对话直接回答"));
-            assertEquals("只替换了上下文", observedLlmInputs.get(0).get(0).content());
-            assertTrue(ask("plain", "normal", "问题").body().contains("纯对话直接回答"));
-            assertFalse(observedLlmInputs.toString().contains("使用表格"));
-            assertEquals(409, ask("plain", "normal", "修改了问题").statusCode());
-            assertTrue(ask("plain", "normal", "问题").body().contains("SUCCESS"));
-            assertEquals(2, observedLlmInputs.size());
-            var denied = assertThrows(io.grpc.StatusRuntimeException.class,
-                    () -> a.getSessionMessages(record.conversation(), "custom"));
-            assertEquals(io.grpc.Status.Code.PERMISSION_DENIED, denied.getStatus().getCode());
-            assertFalse(b.getSessionMessages(record.conversation(), "custom").isEmpty());
-            var stale = assertThrows(io.grpc.StatusRuntimeException.class, () ->
-                b.mutateSessionMessages(record.conversation(), "custom", "旧版本", changes ->
-                    b.mutateSessionMessages(record.conversation(), "custom", "新版本",
-                        newer -> newer.append(AgentMessage.user("新消息")))));
-            assertEquals(io.grpc.Status.Code.ABORTED, stale.getStatus().getCode());
-            var uri = URI.create(base() + "/api/keel/sessions/" + record.conversation() + "/turns");
-            for (var token : TOKENS.keySet()) {
-                var history = http.send(HttpRequest.newBuilder(uri).header("Authorization", token).GET().build(),
-                        HttpResponse.BodyHandlers.ofString());
-                assertEquals(200, history.statusCode());
-                assertEquals(token.equals("tok-user"), history.body().contains("业务模型已校验"));
-            }
-        }
+    void encryptedSecretsAreWriteOnlyAndBoundToTheirNamespace() throws Exception {
+        String secret = UUID.randomUUID().toString();
+        var uri = URI.create(base() + "/api/keel/admin/credentials/model/default");
+        var body = HttpRequest.BodyPublishers.ofString(json.writeValueAsString(Map.of("value",secret)));
+        var builder = HttpRequest.newBuilder(uri).header("Content-Type","application/json").PUT(body);
+        var denied = http.send(builder.setHeader("Authorization","Bearer service-one").build(),HttpResponse.BodyHandlers.ofString());
+        assertEquals(403, denied.statusCode());
+        var saved = http.send(builder.setHeader("Authorization","Bearer " + ADMIN).build(),HttpResponse.BodyHandlers.ofString());
+        assertEquals(200,saved.statusCode());
+        assertFalse(saved.body().contains(secret));
+        assertEquals(secret,credentials.resolve("model","default"));
+        assertFalse(jdbc.queryForObject("SELECT encode(ciphertext,'escape') FROM t_keel_credential",String.class).contains(secret));
+        jdbc.update("UPDATE t_keel_credential SET namespace='other'");
+        assertThrows(GlobalErrors.BizException.class, () -> credentials.resolve("other","default"));
+        assertEquals(0,jdbc.queryForObject("SELECT count(*) FROM t_keel_audit_log WHERE detail LIKE ?",Integer.class,"%"+secret+"%"));
     }
 
     @Test
@@ -455,10 +281,594 @@ class KeelApplicationTest {
         var messages = List.of(AgentMessage.system("指令"), AgentMessage.user("旧问题"),
                 AgentMessage.assistantToolCalls("", List.of(new ToolCall("1", "tool", "{}"))),
                 AgentMessage.toolResult("1", "tool", "旧结果".repeat(500)), AgentMessage.user("新问题"));
-        var input = ModelInput.fit(mapper, messages, List.of(), 300);
+        var input = ModelBudget.fit(mapper, messages, List.of(), 300);
         assertEquals(List.of(messages.get(0), messages.get(4)), input.messages());
-        var large = com.keel.protocol.ToolDescriptor.newBuilder().setName("tool")
-                .setDescription("规则".repeat(200)).build();
-        assertThrows(IllegalArgumentException.class, () -> ModelInput.fit(mapper, messages, List.of(large), 300));
+        var large = new ToolDescriptor("tool","规则".repeat(200),"{}");
+        assertThrows(IllegalArgumentException.class, () -> ModelBudget.fit(mapper, messages, List.of(large), 300));
+    }
+
+    private static HookReply pass() { return HookReply.newBuilder().setAction(CONTINUE).build(); }
+
+    private static HookReply answer(String text) {
+        return HookReply.newBuilder().setAction(SKIP).setModel(ModelResult.newBuilder().setContent(text)).build();
+    }
+
+    private static HookReply call(String name, String arguments) {
+        return callWithId(name,arguments,"c1");
+    }
+
+    private static HookReply callWithId(String name, String arguments, String id) {
+        return HookReply.newBuilder().setAction(SKIP).setModel(ModelResult.newBuilder()
+                .addToolCalls(Call.newBuilder().setId(id).setName(name).setArgumentsJson(arguments))
+                .setUsage(Usage.newBuilder().setInputTokens(20).setOutputTokens(8))).build();
+    }
+
+    private HttpResponse<String> put(String path, Object body, String token) throws Exception {
+        return http.send(HttpRequest.newBuilder(URI.create(base()+"/api/keel/"+path))
+                .header("Authorization","Bearer "+token).header("Content-Type","application/json")
+                .PUT(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(body))).build(),
+                HttpResponse.BodyHandlers.ofString());
+    }
+
+    private Map<String,Object> target(String id, int port) throws Exception {
+        String address = "127.0.0.1:" + port;
+        var reply = put("admin/hook-services", Map.of("departmentId","one","hookAddress",address,
+                "serviceVersion","1","token",CALLBACK),ADMIN);
+        assertEquals(200,reply.statusCode(),reply.body());
+        return new HashMap<>(Map.of("agentId",id,"hookAddress",address,"serviceVersion","1"));
+    }
+
+    private Map<String,Object> remote(String id, String... names) throws Exception {
+        if (department == null) department = new HookService(binding(id,names),0,"1",CALLBACK,null,null);
+        var body = target(id,department.port());
+        if (List.of(names).contains("executeTool")) body.put("tools",List.of(lookup(null)));
+        return body;
+    }
+
+    private Map<String,Object> lookup(String mcp) {
+        var tool = new HashMap<String,Object>();
+        tool.put("name","lookup");
+        tool.put("description","查询");
+        tool.put("inputSchema",Map.of("type","object","required",List.of("id"),
+                "properties",Map.of("id",Map.of("type","string"))));
+        if (mcp != null) tool.put("mcpCode",mcp);
+        return tool;
+    }
+
+    private String publish(Map<String,?> body) throws Exception {
+        var release = post("releases",body);
+        assertEquals("READY",release.path("status").asText(),release.toString());
+        return release.path("releaseId").asText();
+    }
+
+    private String session(String id) {
+        try (var client = KeelClient.local(rpc.getPort(),ADMIN)) {
+            return client.createSession("u-admin",id);
+        }
+    }
+
+    private String ask(String id, String session) throws Exception {
+        return post("agent/ask", Map.of("userId","u-admin","question","private-input","sessionId",session,
+                "agentId",id,"requestId",UUID.randomUUID().toString()),ADMIN).body();
+    }
+
+    private int count(String condition) {
+        telemetry.flush();
+        return jdbc.queryForObject("SELECT count(*) FROM " + condition,Integer.class);
+    }
+
+    @Autowired ThreadPoolExecutor executor;
+    @Autowired AgentStreamService streams;
+
+    @Test void sessionsAreIssuedBoundAndReusableAcrossTurns() throws Exception {
+        assertTrue(executor.getPoolSize() >= executor.getCorePoolSize());
+        assertEquals(128,executor.getQueue().remainingCapacity());
+        String id = create(), other = create();
+        assertThrows(StatusRuntimeException.class, () -> session(id));
+        for (var agent : List.of(id,other))
+            publish(Map.of("agentId",agent,"config",Map.of("model","default","systemPrompt","帮助")));
+        String a = session(id), b = session(id);
+        assertNotEquals(a,b);
+        assertEquals(0,count("t_keel_run"));
+        try (var admin = KeelClient.local(rpc.getPort(),ADMIN);
+             var user = KeelClient.local(rpc.getPort(),"service-one")) {
+            assertNotEquals(user.createSession("unregistered-employee",id),admin.createSession("u-normal",id));
+            assertThrows(StatusRuntimeException.class, () -> user.query("u-normal",id,a,"q").hasNext());
+            assertThrows(StatusRuntimeException.class, () -> admin.query("u-admin",other,a,"q").hasNext());
+            assertThrows(StatusRuntimeException.class, () -> admin.query("u-admin",id,"ses_"+"0".repeat(32),"q").hasNext());
+            assertEquals(400, post("agent/ask",Map.of("userId","u-admin","question","q","agentId",id,"conversationId",a,
+                    "requestId","req"),ADMIN).statusCode());
+            assertEquals(0,count("t_keel_run"));
+            for (int i=0;i<2;i++) admin.query("u-admin",id,a,"第一轮","same").forEachRemaining(e -> {});
+            assertThrows(StatusRuntimeException.class, () -> admin.query("u-admin",id,b,"第一轮","same").hasNext());
+        }
+        query(id,a,"第二轮");
+        query(id,b,"新会话");
+        assertEquals(3,observedLlmInputs.size());
+        assertTrue(observedLlmInputs.get(1).toString().contains("第一轮"));
+        assertFalse(observedLlmInputs.get(2).toString().contains("第一轮"));
+        assertEquals(0,acquisitions.get());
+        assertEquals(0,count("t_keel_event WHERE kind='QUEUE_WAIT'"));
+        assertEquals(3,count("t_keel_event WHERE kind='MEMORY_WRITTEN'"));
+    }
+
+    @Test void customModelAndToolsUseAuthenticatedHooksOnly() throws Exception {
+        configured = false;
+        String id = create();
+        var release = publish(remote(id,HookContract.NAMES.toArray(String[]::new)));
+        behavior = req -> switch (req.getInputCase()) {
+            case ON_RUN_START -> HookReply.newBuilder().setAction(MODIFY).setInstruction("use skill").build();
+            case BEFORE_RECALL -> HookReply.newBuilder().setAction(SKIP)
+                    .setFacts(Facts.newBuilder().putValues("fact","remote")).build();
+            case BEFORE_LLM -> req.getContext().getStep() == 0 ? call("lookup","{\"id\":\"E1\"}") : answer("部门");
+            case AFTER_LLM -> req.getAfterLlm().getToolCallsCount() > 0 ? pass() : HookReply.newBuilder()
+                    .setAction(MODIFY).setModel(ModelResult.newBuilder().setContent("调整")).build();
+            case EXECUTE_TOOL -> HookReply.newBuilder().setAction(SKIP).setToolResult("found").build();
+            case AFTER_TOOL -> HookReply.newBuilder().setAction(MODIFY).setToolResult("filtered").build();
+            case ON_RUN_FINISH -> HookReply.newBuilder().setAction(MODIFY).setAnswer(req.getOnRunFinish()+"完成").build();
+            default -> pass();
+        };
+        String session = session(id);
+        assertTrue(query(id,session,"private-input").contains("调整完成"));
+        assertTrue(observedLlmInputs.isEmpty());
+        assertEquals(0,acquisitions.get());
+        assertEquals(HookContract.NAMES,callbacks.stream().map(HookContract::name).collect(java.util.stream.Collectors.toSet()));
+        assertTrue(callbacks.stream().allMatch(c -> c.getContext().getReleaseId().equals(release)
+                && c.getContext().getSessionId().equals(session) && c.getContext().getRemainingMs() > 0));
+        var inputs = callbacks.stream().filter(HookRequest::hasBeforeLlm).map(HookRequest::getBeforeLlm).toList();
+        assertTrue(inputs.get(0).toString().contains("use skill"));
+        assertTrue(inputs.get(0).toString().contains("remote"));
+        assertTrue(inputs.get(1).toString().contains("filtered"));
+        assertEquals(1,count("t_keel_event WHERE model_source='department' AND input_tokens=20"));
+        assertEquals(1,count("t_keel_event WHERE model_source='department' AND input_tokens=-1"));
+        assertEquals(0,count("t_keel_event WHERE kind LIKE 'SANDBOX%'"));
+        assertEquals(0,count("t_keel_event e WHERE e::text LIKE '%private-input%' OR e::text LIKE '%secret%'"));
+    }
+    @Test void invalidHookOrServiceFailureNeverFallsThroughToDefault() throws Exception {
+        String id = create();
+        var release = publish(remote(id,"beforeLLM","afterLLM"));
+        var session = session(id);
+        behavior = req -> { throw new IllegalStateException("service down"); };
+        assertTrue(ask(id,session).contains("FAILED"));
+        assertEquals(1,callbacks.size());
+        behavior = req -> HookReply.newBuilder().setAction(SKIP).build();
+        assertTrue(ask(id,session).contains("FAILED"));
+        behavior = req -> answer("invalid at afterLLM");
+        assertTrue(ask(id,session).contains("FAILED"));
+        behavior = req -> HookReply.getDefaultInstance();
+        assertTrue(ask(id,session).contains("FAILED"));
+        assertEquals(4,count("t_keel_run WHERE status='FAILED'"));
+        assertEquals(0,count("t_keel_event WHERE kind LIKE 'HOOK_%'"));
+        assertTrue(observedLlmInputs.isEmpty());
+        var bad = remote(id,"beforeLLM");
+        bad.put("serviceVersion","2");
+        assertEquals("FAILED",post("releases",bad).path("status").asText());
+        assertEquals(release,registry.requireActiveAgent(id,new ServiceAccess.Caller("one",false)).releaseId());
+        bad.put("hooks",List.of("unknown"));
+        assertEquals(400,post("releases",bad,ADMIN).statusCode());
+        behavior = req -> HookReply.newBuilder().setAction(TERMINATE).setAnswer("early").build();
+        assertTrue(query(id,session,"q").contains("early"));
+        assertTrue(observedLlmInputs.isEmpty());
+        behavior = req -> pass();
+        configured = false;
+        assertTrue(ask(id,session).contains("默认模型未配置"));
+    }
+
+    @Test void hookModificationsUseDefaultModelAndRespectMemoryPolicy() throws Exception {
+        String id = create();
+        var body = remote(id,"beforeLLM","beforeMemoryWrite");
+        body.put("config",Map.of("enableMemoryProposals",true));
+        publish(body);
+        behavior = req -> {
+            if (req.hasBeforeMemoryWrite()) return HookReply.newBuilder().setAction(SKIP).setDiscardProposal(true).build();
+            var input = req.getBeforeLlm().getMessages().toBuilder();
+            input.addItems(ChatMessage.newBuilder().setRole(ChatMessage.Role.SYSTEM).setContent("instruction"));
+            return HookReply.newBuilder().setAction(MODIFY).setMessages(input).build();
+        };
+        assertTrue(query(id,session(id),"请记住币种港元").contains("默认回答"));
+        assertEquals(2,observedLlmInputs.size());
+        assertTrue(observedLlmInputs.get(0).toString().contains("instruction"));
+        assertTrue(callbacks.stream().anyMatch(c -> c.getBeforeMemoryWrite().hasProposal()));
+        assertNull(memory.listRuns(ServerlessRegistryService.computeScope("u-admin",id),1).get(0).result().proposal());
+        assertEquals(0,acquisitions.get());
+    }
+
+    private static HookReply lookupStep(HookRequest req) {
+        if (req.hasExecuteTool()) return HookReply.newBuilder().setAction(SKIP).setToolResult("private-result").build();
+        if (!req.hasBeforeLlm()) return pass();
+        return req.getContext().getStep() == 0 ? call("lookup","{\"id\":\"E1\"}") : answer("done");
+    }
+
+    @Test void toolAuthorizationSurvivesRewriteAndMcpRevocation() throws Exception {
+        String id = create();
+        var m = remote(id,"beforeLLM","beforeTool","executeTool");
+        m.put("tools",List.of(lookup("finance")));
+        publish(m);
+        String session = session(id);
+        behavior = KeelApplicationTest::lookupStep;
+        assertTrue(ask(id,session).contains("FAILED"));
+        registry.updateMcpGrants(id,List.of("finance"),"admin");
+        assertTrue(query(id,session,"q").contains("done"));
+        for (String name : List.of("sandbox_shell","unknown","lookup")) {
+            behavior = req -> req.hasBeforeTool() ? HookReply.newBuilder().setAction(MODIFY)
+                    .setCall(req.getBeforeTool().toBuilder().setName(name).setArgumentsJson("{\"id\":true}")).build()
+                    : lookupStep(req);
+            assertTrue(ask(id,session).contains("FAILED"));
+        }
+        behavior = KeelApplicationTest::lookupStep;
+        registry.setMcpEnabled("finance",false,"admin");
+        assertTrue(ask(id,session).contains("FAILED"));
+        assertEquals(1,callbacks.stream().filter(HookRequest::hasExecuteTool).count());
+        assertEquals(0,acquisitions.get());
+    }
+
+    @Test void followUpIsANewRunWithOnlyCommittedHistory() throws Exception {
+        var id = create();
+        publish(remote(id,"beforeLLM"));
+        var session = session(id);
+        behavior = req -> HookReply.newBuilder().setAction(TERMINATE).setAnswer("请提供单号").build();
+        assertTrue(query(id,session,"查报销").contains("请提供单号"));
+        behavior = req -> answer("查到了");
+        assertTrue(query(id,session,"E1024").contains("查到了"));
+        assertEquals(2,count("t_keel_run WHERE status='SUCCESS'"));
+        assertNotEquals(callbacks.get(0).getContext().getRunId(),callbacks.get(1).getContext().getRunId());
+        assertEquals(0,callbacks.get(1).getContext().getStep());
+        assertTrue(callbacks.get(1).getBeforeLlm().getMessages().getItemsList().stream()
+                .anyMatch(msg -> msg.getContent().equals("请提供单号")));
+    }
+
+    @Test void releaseIsPinnedAndOnlyOneTurnRunsPerSession() throws Exception {
+        var id = create();
+        var old = publish(remote(id,"beforeLLM","afterLLM"));
+        String session = session(id);
+        var entered = new CountDownLatch(1);
+        var proceed = new CountDownLatch(1);
+        behavior = req -> {
+            if (!req.hasBeforeLlm()) return pass();
+            entered.countDown();
+            try { proceed.await(3,TimeUnit.SECONDS); }
+            catch (InterruptedException ex) { throw new IllegalStateException(ex); }
+            return answer("old");
+        };
+        var first = CompletableFuture.supplyAsync(() -> query(id,session,"first"));
+        try {
+            assertTrue(entered.await(2,TimeUnit.SECONDS));
+            assertEquals(409,post("agent/ask",Map.of("userId","u-admin","agentId",id,"sessionId",session,"requestId","new",
+                    "question","q"),ADMIN).statusCode());
+            publish(Map.of("agentId",id,"config",Map.of("model","default")));
+            assertTrue(query(id,session(id),"other").contains("默认回答"));
+            assertFalse(first.isDone());
+        } finally { proceed.countDown(); }
+        assertTrue(first.get().contains("old"));
+        assertEquals(old,callbacks.get(1).getContext().getReleaseId());
+        var rollback = post("releases/"+old+"/rollback",Map.of());
+        assertEquals("READY",rollback.path("status").asText());
+        assertNotEquals(old,rollback.path("releaseId").asText());
+        assertTrue(query(id,session,"next").contains("old"));
+    }
+
+    @Test void onlyApprovedOperationsAcquireASandboxAndAlwaysReleaseIt() throws Exception {
+        String id = create();
+        var body = remote(id,"beforeLLM","executeTool");
+        body.put("config",Map.of("sandboxShell",true));
+        assertEquals(403,post("releases",body,"service-one").statusCode());
+        publish(body);
+        String session = session(id);
+        for (String script : List.of("unavailable","ok","fail","timeout","wait")) {
+            available = !script.equals("unavailable");
+            behavior = req -> switch (req.getContext().getStep()) {
+                case 0 -> lookupStep(req);
+                case 1 -> callWithId("sandbox_shell","{\"script\":\""+script+"\"}", "c2");
+                default -> answer("done");
+            };
+            if ("wait".equals(script)) {
+                var task = CompletableFuture.supplyAsync(() -> {
+                    try { return ask(id,session); } catch (Exception ex) { throw new RuntimeException(ex); }
+                });
+                for (int i=0;i<100 && acquisitions.get()<5;i++) Thread.sleep(20);
+                assertEquals(5,acquisitions.get());
+                var run = jdbc.queryForObject("SELECT id FROM t_keel_run WHERE status='RUNNING'",String.class);
+                post("agent/stop?taskId="+run,Map.of());
+                assertTrue(task.get().contains("CANCELLED"));
+            } else {
+                var result = ask(id,session);
+                String expected = switch (script) {
+                    case "ok" -> "SUCCESS";
+                    case "timeout" -> "TIMEOUT";
+                    default -> "FAILED";
+                };
+                assertTrue(result.contains(expected),result);
+            }
+        }
+        for (int i=0;i<100 && releases.get()<4;i++) Thread.sleep(20);
+        assertEquals(4,releases.get());
+        assertEquals(0,count("t_keel_event WHERE kind LIKE 'SANDBOX_%'"));
+        assertEquals(5,callbacks.stream().filter(HookRequest::hasExecuteTool).count());
+        assertTrue(observedLlmInputs.isEmpty());
+    }
+
+    @Test void hookCannotDowngradeSandboxOrRegisterCrossDepartmentService() throws Exception {
+        String id = create();
+        var body = remote(id,"beforeLLM","beforeTool","executeTool");
+        body.put("config",Map.of("sandboxShell",true));
+        publish(body);
+        behavior = req -> req.hasBeforeTool()
+                ? HookReply.newBuilder().setAction(MODIFY).setCall(req.getBeforeTool().toBuilder()
+                    .setName("lookup").setArgumentsJson("{\"id\":\"x\"}")).build()
+                : call("sandbox_shell","{\"script\":\"echo test\"}");
+        assertTrue(ask(id,session(id)).contains("FAILED"));
+        assertEquals(0,acquisitions.get());
+        assertFalse(callbacks.stream().anyMatch(HookRequest::hasExecuteTool));
+        var other = post("agents",Map.of("departmentId","two","name","other")).path("agentId").asText();
+        body.put("agentId",other);
+        assertEquals("FAILED",post("releases",body).path("status").asText());
+        body.put("endpoint","untrusted");
+        assertEquals(400,post("releases",body,ADMIN).statusCode());
+    }
+
+    @Test void cancellationPropagatesToInFlightHook() throws Exception {
+        String id = create();
+        publish(remote(id,"beforeLLM"));
+        var entered = new CountDownLatch(1);
+        var cancelled = new CountDownLatch(1);
+        behavior = req -> {
+            io.grpc.Context.current().addListener(ctx -> cancelled.countDown(), Runnable::run);
+            entered.countDown();
+            try { cancelled.await(5,TimeUnit.SECONDS); }
+            catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            return pass();
+        };
+        var task = CompletableFuture.supplyAsync(() -> {
+            try { return ask(id,session(id)); } catch (Exception ex) { throw new RuntimeException(ex); }
+        });
+        assertTrue(entered.await(2,TimeUnit.SECONDS));
+        String run = jdbc.queryForObject("SELECT id FROM t_keel_run WHERE status='RUNNING'",String.class);
+        post("agent/stop?taskId="+run,Map.of());
+        assertTrue(task.get().contains("CANCELLED"));
+        assertTrue(cancelled.await(1,TimeUnit.SECONDS));
+        assertTrue(observedLlmInputs.isEmpty());
+        assertEquals(1,callbacks.size());
+    }
+
+    @Test void noSideEffectReplayAfterHookDeadline() throws Exception {
+        String id = create();
+        publish(remote(id,"beforeLLM","executeTool"));
+        behavior = req -> {
+            if (!req.hasExecuteTool()) return lookupStep(req);
+            var done = new CountDownLatch(1);
+            io.grpc.Context.current().addListener(ctx -> done.countDown(),Runnable::run);
+            try { done.await(5,TimeUnit.SECONDS); }
+            catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            return pass();
+        };
+        assertTrue(ask(id,session(id)).contains("TIMEOUT"));
+        assertEquals(1,callbacks.stream().filter(HookRequest::hasExecuteTool).count());
+        assertTrue(observedLlmInputs.isEmpty());
+        assertEquals(0,count("t_keel_memory_turn"));
+    }
+
+    @Test void saturatedPoolRejectsAndCancellingQueuedRunFreesCapacity() throws Exception {
+        String id = create();
+        publish(Map.of("agentId",id,"config",Map.of("model","default")));
+        String first = session(id), second = session(id);
+        int max = executor.getMaximumPoolSize();
+        int core = executor.getCorePoolSize();
+        var busy = new CountDownLatch(core);
+        var release = new CountDownLatch(1);
+        Runnable filler = () -> {};
+        try (var client = KeelClient.local(rpc.getPort(),ADMIN)) {
+            executor.setMaximumPoolSize(core);
+            for (int i=0;i<core;i++) executor.execute(() -> {
+                busy.countDown();
+                try { release.await(5,TimeUnit.SECONDS); }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            });
+            assertTrue(busy.await(2,TimeUnit.SECONDS));
+            var queued = client.query("u-admin",id,first,"queued");
+            for (int i=0;i<100 && executor.getQueue().isEmpty();i++) Thread.sleep(10);
+            assertEquals(1,executor.getQueue().size());
+            while (executor.getQueue().remainingCapacity()>0) executor.execute(filler);
+            var rejected = assertThrows(StatusRuntimeException.class,
+                    () -> client.query("u-admin",id,second,"rejected").hasNext());
+            assertEquals(io.grpc.Status.Code.RESOURCE_EXHAUSTED,rejected.getStatus().getCode());
+            assertEquals(1,count("t_keel_run WHERE error_code='RESOURCE_EXHAUSTED'"));
+            String run = jdbc.queryForObject("SELECT id FROM t_keel_run WHERE status='RUNNING'",String.class);
+            post("agent/stop?taskId="+run,Map.of());
+            assertEquals("cancel",queued.next().getType());
+            assertEquals(1,executor.getQueue().remainingCapacity());
+            assertTrue(observedLlmInputs.isEmpty());
+        } finally {
+            executor.getQueue().removeIf(runnable -> runnable == filler);
+            executor.setMaximumPoolSize(max);
+            release.countDown();
+        }
+    }
+
+    @Autowired KeelHooks local;
+
+    @Test void springAndJavaSpiShareTheSameAgentScopedIndex() throws Exception {
+        String id = "agt_local";
+        jdbc.update("INSERT INTO t_keel_agent(agent_id,name,department_id) VALUES(?,'local','one')",id);
+        assertEquals(Set.of("beforeLLM","onRunFinish"),Set.copyOf(local.find(id).capabilities().getHooksList()));
+        assertNull(local.find("other"));
+        BeforeLLMHook hook = (ctx,input) -> answer("conflict");
+        assertThrows(IllegalArgumentException.class, () -> KeelHooks.discover(id,hook,hook));
+        var release = publish(Map.of("agentId",id,"localHooks",true));
+        configured = false;
+        behavior = req -> answer("local");
+        String session = session(id);
+        assertTrue(query(id,session,"Q").contains("local via SPI"));
+        assertEquals(1,callbacks.size());
+        assertEquals(release,callbacks.get(0).getContext().getReleaseId());
+        assertEquals(0,count("t_keel_credential"));
+        behavior = req -> HookReply.newBuilder().setAction(SKIP).build();
+        assertTrue(ask(id,session).contains("FAILED"));
+        assertTrue(observedLlmInputs.isEmpty());
+    }
+
+    @Test void remoteDiscoversOnlyOncePerRunAndRefreshesWithoutPublication() throws Exception {
+        var probes = new AtomicInteger();
+        var calls = new AtomicInteger();
+        String id = create();
+        var service = new HooksGrpc.HooksImplBase() {
+            @Override public void describe(Probe p, io.grpc.stub.StreamObserver<Capabilities> out) {
+                var capabilities = Capabilities.newBuilder().setContractVersion("v1");
+                if (probes.incrementAndGet() == 1) capabilities.addHooks("beforeLLM");
+                out.onNext(capabilities.build());
+                out.onCompleted();
+            }
+            @Override public void invoke(HookRequest req, io.grpc.stub.StreamObserver<HookReply> out) {
+                assertTrue(req.hasBeforeLlm());
+                calls.incrementAndGet();
+                var step = req.getContext().getStep();
+                out.onNext(step < 2 ? callWithId("propose_memory","{\"key\":\"币种\",\"value\":\"港元\"}","c"+step)
+                        : answer("three steps"));
+                out.onCompleted();
+            }
+        };
+        var server = io.grpc.ServerBuilder.forPort(0).addService(service).build().start();
+        try {
+            var body = target(id,server.getPort());
+            body.put("config",Map.of("enableMemoryProposals",true,"model","default"));
+            var release = publish(body);
+            var manifest = jdbc.queryForObject("SELECT manifest FROM t_keel_release WHERE release_id=?",String.class,release);
+            assertFalse(json.readTree(manifest).has("hooks"));
+            var sid = session(id);
+            assertEquals(0,probes.get());
+            assertTrue(query(id,sid,"记住币种港元").contains("three steps"));
+            assertEquals(1,probes.get());
+            assertEquals(3,calls.get());
+            assertTrue(query(id,sid,"next").contains("默认回答"));
+            assertEquals(2,probes.get());
+            assertEquals(3,calls.get());
+        } finally { server.shutdownNow(); }
+        assertTrue(ask(id,session(id)).contains("FAILED"));
+        assertEquals(1,observedLlmInputs.size());
+    }
+
+    @Test void differentAgentsOnOneServiceHaveSeparateCapabilities() throws Exception {
+        String a = create(), b = create(), unknown = create();
+        var both = KeelHooks.discover(a,(BeforeLLMHook)(ctx,q) -> answer("first"),new OnRunFinishHook() {
+            public String agentId() { return b; }
+            public HookReply execute(ExecutionContext ctx, String text) {
+                return HookReply.newBuilder().setAction(MODIFY).setAnswer(text+" second").build();
+            }
+        });
+        department = new HookService(both,0,"1",CALLBACK,null,null);
+        for (var agent : List.of(a,b,unknown)) publish(target(agent,department.port()));
+        assertTrue(query(a,session(a),"q").contains("first"));
+        assertTrue(query(b,session(b),"q").contains("默认回答 second"));
+        assertTrue(ask(unknown,session(unknown)).contains("FAILED"));
+        var body = target(a,department.port());
+        body.put("tools",List.of(lookup(null)));
+        publish(body);
+        assertTrue(ask(a,session(a)).contains("FAILED"));
+        assertEquals(1,observedLlmInputs.size());
+    }
+
+    @Test void serviceCredentialsScopeDepartmentsWithoutLookingUpEmployees() throws Exception {
+        var id = create();
+        publish(remote(id,"beforeLLM"));
+        behavior = req -> answer(req.getContext().getUserId());
+        var response = put("admin/departments/one/token",Map.of(),ADMIN);
+        String token = json.readTree(response.body()).path("data").path("token").asText();
+        assertEquals(403, post("agents",Map.of("departmentId","one","name","x"),token).statusCode());
+        var other = post("agents",Map.of("departmentId","two","name","x")).path("agentId").asText();
+        publish(Map.of("agentId",other,"config",Map.of("model","default")));
+        try (var client = KeelClient.local(rpc.getPort(),token);
+             var wrong = KeelClient.local(rpc.getPort(),CALLBACK)) {
+            assertThrows(StatusRuntimeException.class, () -> wrong.createSession("u",id));
+            assertThrows(StatusRuntimeException.class, () -> client.createSession("u",other));
+            String user = "employee-external-42";
+            var session = client.createSession(user,id);
+            client.query(user,id,session,"q").forEachRemaining(e -> {});
+            assertEquals(user,callbacks.get(0).getContext().getUserId());
+            assertThrows(StatusRuntimeException.class, () -> client.query("another",id,session,"q").hasNext());
+            put("admin/departments/one/token",Map.of(),ADMIN);
+            assertThrows(StatusRuntimeException.class, () -> client.createSession(user,id));
+        }
+        assertEquals(200,put("admin/hook-services",Map.of("departmentId","one","serviceVersion","1",
+                "hookAddress","127.0.0.1:"+department.port(),"token",UUID.randomUUID().toString()),ADMIN).statusCode());
+        assertTrue(ask(id,session(id)).contains("UNAUTHENTICATED"));
+        assertEquals(1,callbacks.size());
+        assertTrue(observedLlmInputs.isEmpty());
+    }
+
+    @Test void repeatingAToolIdInAnotherStepNeverExecutesItTwice() throws Exception {
+        var id = create();
+        publish(remote(id,"beforeLLM","executeTool"));
+        behavior = req -> req.hasExecuteTool() ? KeelHooks.toolResult("done") : call("lookup","{\"id\":\"E1\"}");
+        assertTrue(ask(id,session(id)).contains("FAILED"));
+        assertEquals(1,callbacks.stream().filter(HookRequest::hasExecuteTool).count());
+    }
+
+    @Test void eventStorageFailureDoesNotRollBackTurnsOrLockTheSession() throws Exception {
+        var id = create();
+        publish(remote(id,"beforeLLM"));
+        String sid = session(id);
+        jdbc.execute("ALTER TABLE t_keel_event ADD CONSTRAINT reject_events CHECK(false) NOT VALID");
+        try {
+            behavior = req -> { throw new IllegalStateException(); };
+            assertTrue(ask(id,sid).contains("FAILED"));
+            behavior = req -> answer("ok");
+            assertTrue(query(id,sid,"hi").contains("ok"));
+            assertEquals(0,count("t_keel_event"));
+            assertEquals(0,count("t_keel_run WHERE status='RUNNING'"));
+            assertEquals(1,count("t_keel_memory_turn"));
+        } finally { jdbc.execute("ALTER TABLE t_keel_event DROP CONSTRAINT reject_events"); }
+        assertTrue(query(id,sid,"after").contains("ok"));
+        assertEquals(1,count("t_keel_event WHERE kind='RUN_SUCCESS'"));
+    }
+
+    @Test void expiryOnlyReclaimsOverdueRuns() throws Exception {
+        var id = create();
+        publish(Map.of("agentId",id,"config",Map.of("model","default")));
+        var session = session(id);
+        query(id,session,"old");
+        jdbc.update("UPDATE t_keel_run SET status='RUNNING',deadline_at=now()+interval '1 minute'");
+        streams.expire();
+        assertEquals(1,count("t_keel_run WHERE status='RUNNING'"));
+        jdbc.update("UPDATE t_keel_run SET deadline_at=now()-interval '1 second'");
+        streams.expire();
+        assertEquals(1,count("t_keel_run WHERE status='TIMEOUT'"));
+        assertTrue(query(id,session,"next").contains("默认回答"));
+    }
+
+    @Test void springBootExposesOnlyTheConfiguredHooksWithoutRegistration() throws Exception {
+        String id = create();
+        var configuration = org.springframework.boot.autoconfigure.AutoConfigurations.of(HookAutoConfiguration.class);
+        new org.springframework.boot.test.context.runner.ApplicationContextRunner()
+                .withConfiguration(configuration)
+                .withPropertyValues("keel.hooks.agent-id="+id,"keel.hooks.port=0","keel.hooks.token="+CALLBACK,
+                        "keel.hooks.version=1")
+                .withBean(BeforeLLMHook.class, () -> (ctx, input) -> KeelHooks.answer("auto-configured"))
+                .run(application -> {
+                    var service = application.getBean(HookService.class);
+                    publish(target(id,service.port()));
+                    assertTrue(query(id,session(id),"hello").contains("auto-configured"));
+                });
+        assertTrue(ask(id,session(id)).contains("FAILED"));
+        assertTrue(observedLlmInputs.isEmpty());
+    }
+
+    @Test void concurrentSessionsNeverShareShortTermMessages() throws Exception {
+        String id = create();
+        publish(Map.of("agentId",id,"config",Map.of("model","default")));
+        var tasks = new ArrayList<CompletableFuture<Void>>();
+        for (int i=0;i<12;i++) {
+            String sid = session(id);
+            tasks.add(CompletableFuture.runAsync(() -> {
+                query(id,sid,"first " + sid);
+                query(id,sid,"second " + sid);
+            }));
+        }
+        CompletableFuture.allOf(tasks.toArray(CompletableFuture[]::new)).get(15,TimeUnit.SECONDS);
+        assertEquals(24,observedLlmInputs.size());
+        for (var turn : observedLlmInputs) {
+            var prompts = turn.stream().filter(m -> m.role()==Role.USER).map(AgentMessage::content).toList();
+            if (prompts.get(prompts.size()-1).startsWith("second"))
+                assertEquals(List.of(prompts.get(1).replace("second","first"), prompts.get(1)),prompts);
+        }
+        assertEquals(24,count("t_keel_run WHERE status='SUCCESS'"));
     }
 }

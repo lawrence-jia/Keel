@@ -1,0 +1,91 @@
+syntax = "proto3";
+package keel.hooks.v1;
+option java_package = "com.keel.hook";
+option java_multiple_files = true;
+
+service Hooks {
+  rpc Describe(Probe) returns (Capabilities);
+  rpc Invoke(HookRequest) returns (HookReply);
+}
+message Probe {}
+message Capabilities {
+  reserved 1, 2, 3;
+  string contract_version = 4;
+  repeated string hooks = 5;
+  repeated string tools = 6;
+}
+message ExecutionContext {
+  string run_id = 1;
+  string trace_id = 2;
+  string release_id = 3;
+  string agent_id = 4;
+  string session_id = 5;
+  string user_id = 6;
+  int32 step = 7;
+  int64 remaining_ms = 8;
+  string service_version = 9;
+  string department_id = 10;
+  string request_id = 11;
+}
+message Question { string query = 1; }
+message Facts { map<string,string> values = 1; }
+message Call { string id = 1; string name = 2; string arguments_json = 3; }
+message Tool { string name = 1; string description = 2; string schema_json = 3; }
+message Observation { Call call = 1; string content = 2; }
+message ChatMessage {
+  enum Role { UNKNOWN = 0; SYSTEM = 1; USER = 2; ASSISTANT = 3; TOOL = 4; }
+  Role role = 1;
+  string content = 2;
+  repeated Call tool_calls = 3;
+  string tool_call_id = 4;
+  string name = 5;
+}
+message Messages { repeated ChatMessage items = 1; }
+message ModelInput {
+  Messages messages = 1;
+  repeated Tool tools = 2;
+  reserved 3;
+}
+message Usage { int64 input_tokens = 1; int64 output_tokens = 2; }
+message ModelResult { string content = 1; repeated Call tool_calls = 2; Usage usage = 3; }
+message Proposal { string key = 1; string value = 2; }
+message MemoryWrite { string query = 1; string answer = 2; Proposal proposal = 3; }
+
+message HookRequest {
+  ExecutionContext context = 1;
+  oneof input {
+    Question on_run_start = 2;
+    Question before_recall = 3;
+    Facts after_recall = 4;
+    Messages build_context = 5;
+    ModelInput before_llm = 6 [json_name="beforeLLM"];
+    ModelResult after_llm = 7 [json_name="afterLLM"];
+    Call before_tool = 8;
+    Call execute_tool = 9;
+    Observation after_tool = 10;
+    MemoryWrite before_memory_write = 11;
+    string on_run_finish = 12;
+  }
+}
+enum Action {
+  UNSPECIFIED = 0;
+  CONTINUE = 1;
+  MODIFY = 2;
+  SKIP = 3;
+  reserved 4;
+  TERMINATE = 5;
+}
+message HookReply {
+  Action action = 1;
+  oneof result {
+    string instruction = 2;
+    Facts facts = 3;
+    Messages messages = 4;
+    ModelResult model = 5;
+    Call call = 6;
+    string tool_result = 7;
+    Proposal proposal = 8;
+    string answer = 9;
+    bool discard_proposal = 10;
+  }
+}

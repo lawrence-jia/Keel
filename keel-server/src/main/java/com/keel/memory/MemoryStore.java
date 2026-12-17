@@ -1,10 +1,9 @@
 package com.keel.memory;
 
-import com.keel.sdk.MemoryContextEngine.MemoryProposal;
+import com.keel.api.MemoryContextEngine.MemoryProposal;
 import com.keel.GlobalErrors.BizException;
 import org.springframework.http.HttpStatus;
 import org.springframework.scheduling.annotation.Scheduled;
-import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.stereotype.Component;
@@ -52,13 +51,7 @@ public class MemoryStore {
 
     private void ensure(String scope) {
         if (scope == null || !scope.matches("[a-zA-Z0-9_-]{1,128}")) throw new IllegalArgumentException("invalid scope");
-        if (db.queryForObject("select count(*) from t_keel_memory where scope=?", Integer.class, scope) == 0) {
-            try {
-                db.update("insert into t_keel_memory(scope) values(?)", scope);
-            } catch (DuplicateKeyException race) {
-                // A different instance created the same workspace.
-            }
-        }
+        db.update("insert into t_keel_memory(scope) values(?) on conflict do nothing",scope);
     }
 
     private long lock(String scope) {
@@ -88,8 +81,8 @@ public class MemoryStore {
 
     private Map<String, String> facts(String encoded) {
         var facts = new TreeMap<String, String>();
-        json.read(encoded, com.fasterxml.jackson.databind.JsonNode.class).fields()
-                .forEachRemaining(entry -> facts.put(entry.getKey(), entry.getValue().textValue()));
+        json.read(encoded, com.fasterxml.jackson.databind.JsonNode.class).properties()
+                .forEach(entry -> facts.put(entry.getKey(), entry.getValue().textValue()));
         return facts;
     }
 
@@ -180,13 +173,17 @@ public class MemoryStore {
         return tx.execute(status -> {
             lock(scope);
             Memory mem = load(scope);
-            List<TurnPair> history = (conversation == null || conversation.isBlank())
+            var history = history(scope, conversation, clamped);
+            return new ContextSlice(mem.revision(), mem.applied(), mem.facts(), history);
+        });
+    }
+
+    List<TurnPair> history(String scope, String conversation, int limit) {
+        return (conversation == null || conversation.isBlank())
                     ? List.of()
                     : db.query("select question, reply from t_keel_memory_turn where scope=? and conversation=? order by generation desc limit ?",
                     (rs, i) -> new TurnPair(rs.getString(1), json.read(rs.getString(2), Result.class).answer()),
-                    scope, conversation, clamped);
-            return new ContextSlice(mem.revision(), mem.applied(), mem.facts(), history);
-        });
+                    scope, conversation, limit);
     }
 
     public Result recordTurn(String scope, String conversation, String requestId, String question,

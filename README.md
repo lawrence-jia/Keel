@@ -1,311 +1,183 @@
 # Keel
 
-Keel 是企业内部共享的 Agent 运行基座。部门通过管理接口申请稳定的 `agentId`，配置 Agent，按需发布自定义 Java 模块。基座统一承接调用流量，管理身份、权限、会话、记忆和执行过程。
+Keel 是企业内部共享的 Agent 运行基座。业务后端完成用户认证、业务授权、检索和问题拼接，每轮只提交 **`userId + agentId + sessionId + query`**。Keel 承接请求，运行固定的 ReAct 循环，管理会话、记忆和执行轨迹。部门按需实现 Hook，复用其余默认能力。
 
-**业务应用在调用前完成资源授权、数据筛选和输入拼接。每轮只向基座提交三个 ID 和一条最终 query。**
+[Java SDK](keel-client) 负责发现业务实现和暴露服务。[API](keel-api) 定义消息与动作，[Runtime](keel-runtime) 推进循环，[Server](keel-server) 负责接入、调度和持久化。
+
+## 业务接入
+
+业务后端引入 `com.keel:keel-client:0.1.0`。本地可先执行 `./mvnw -pl keel-client -am install`。以下 HTTP 路径均以 `/api/keel` 开头，使用 `Authorization: Bearer <token>`。管理员和部门服务各用自己的凭证。
+
+1. 管理员调用 `PUT /api/keel/admin/departments/{departmentId}/token?publish=true` 签发部门服务令牌，取回 `data.token` 后交给业务后端。省略 `publish=true` 时仅允许调用。重复签发会轮换令牌，同路径 `DELETE` 可撤销。
+2. 部门调用 `POST /api/keel/agents` **申请 Agent**，提交 `departmentId` 和名称，取得 `agentId`。一个部门可申请多个 Agent，升级时沿用原 ID。
+3. 按需**实现 Hook**。只用默认能力时跳过此步。同 JVM 时在应用内关联 Agent 与实现，跨 JVM 时由 SDK 暴露 gRPC 服务。
+4. 调用 `POST /api/keel/releases` **发布 Agent**，提交 `agentId`、版本、模型配置和允许使用的工具。跨 JVM 时还要绑定稳定的 gRPC 服务名或地址。取得 `releaseId`，状态为 `READY` 且版本已生效后即可调用。注册和发布均不提交 Hook 清单。发布记录保存调用目标和策略，具体实现留到运行时发现。
+5. 业务后端从企业登录态取得 `userId`，在首轮问答前调用 `CreateSession(userId, agentId)` **创建会话**，后续各轮复用返回的 `sessionId`。创建会话不启动循环。
+6. 业务后端调用 `Query` **发起问答**，消费返回的事件流。每个新问题创建独立的 Run，同一会话按轮次串行执行。
+
+发布体按部署方式三选一。远程模式请先[配置回调](#远程服务配置)。`READY` 表示配置生效，远端能力在执行时检查。
+
+| 模式 | 最小发布体 |
+|---|---|
+| 默认 | `{"agentId":"agt_demo","config":{"model":"default"}}` |
+| 同 JVM | `{"agentId":"agt_demo","localHooks":true}` |
+| 跨 JVM | `{"agentId":"agt_demo","hookAddress":"finance.internal:9443","serviceVersion":"1"}` |
 
 ```java
-client.query(userId, agentId, sessionId, query);
+// 开发环境示例，client 由应用创建一次并在关闭时释放。
+var client = KeelClient.local(9095, serviceToken);
+String sessionId = client.createSession(userId, agentId);
+client.query(userId, agentId, sessionId, "帮我查一下报销进度")
+      .forEachRemaining(e -> System.out.println(e.getDataJson()));
+// 第一轮已结束，用户补充单号后开启新的 Run。
+client.query(userId, agentId, sessionId, "单号是 E1024")
+      .forEachRemaining(e -> System.out.println(e.getDataJson()));
 ```
 
-> **实现状态**　本文描述选定的 Koupleless 目标架构。仓库已有 Java 17、Spring Boot 3.5.7、HTTP/SSE 问答、执行引擎和持久化能力。Koupleless 集成、平台分配 Agent ID、模块发布管理和调用 SDK 尚待实现。下文的管理 API、状态、Java 接口和响应均为设计示例，不能直接用当前服务联调。
+[Query 协议](keel-client/src/main/proto/keel.proto)只有上述四个业务字段。SDK 通过 RPC 元数据传递服务凭证和 `requestId`。重试同一次提交时复用 `requestId`，用户补充信息时生成新值。
 
-## 业务方接入路线
+## Hook 的发现与调用
 
-| 阶段 | 业务方操作 | 完成标志 |
-| --- | --- | --- |
-| 申请 | 使用企业身份在管理控制台或管理 API 创建 Agent | 拿到平台分配的 `agentId`，状态为 `CREATED` |
-| 定义 | 配置默认能力，或实现自定义 Java 扩展并打包 | 获得可发布的配置版本或模块制品 |
-| 提交发布 | 指定目标环境、版本和 Agent 绑定关系 | 拿到 `releaseId`，可以跟踪本次发布 |
-| 注册 | 基座解析配置，或安装模块并发现 Agent Bean | 目标实例已校验并登记可执行对象，尚未接流量 |
-| 上线 | 基座检查就绪状态，切换路由 | 对应发布为 `READY`，目标版本可接收授权请求 |
-| 调用 | 应用构造最终 query，使用原 `agentId` 发起多轮请求 | 收到本轮结果，可继续会话 |
+**先发现，后调用。** 业务方只实现需要的接口。SDK 从业务应用中收集实现，Keel 为当前 Run 构建一张只读的 Hook 表。循环每到一个节点只查本地表，命中才调用，未命中就沿用默认行为。
 
-只使用默认能力时，申请、配置和首次发布可以在控制台一次完成，业务方无需编写 Java 代码。需要替换任意能力时，再为同一个 `agentId` 发布模块。所有 Agent 使用相同的调用接口和执行循环。
+| 部署方式 | 实现在哪里 | 发现时机 | 命中后的调用 |
+|---|---|---|---|
+| 全部默认 | 无业务实现 | 无需发现 | 运行基座默认逻辑 |
+| 同 JVM | 与 ReAct 循环位于同一 Java 进程 | 应用启动时收集，Run 开始时按 Agent 选取 | 直接调用 Java 对象 |
+| 跨 JVM | 部门独立部署的服务 | 服务启动时收集，Keel 每个 Run 调用一次 `Describe` | 远程代理发起一次 `Invoke` |
 
-## 基座架构
+同一台机器上的两个 Java 进程也走跨 JVM 路径。两种方式共享接口、输入与返回动作，主循环只依赖解析后的 Hook 表。
 
 ```mermaid
-flowchart TB
-    Dev[部门开发者或 CI] -->|申请与发布| Admin[Keel 管理接口]
-    Dev -->|上传模块| Repo[(制品仓库)]
-    Admin -->|记录归属、版本和目标环境| DB[(Keel 数据库)]
-    Admin -->|下发发布任务| Loader
-    Repo -->|按摘要获取制品| Loader
-    App[上层业务应用] -->|三个 ID 和 query| Entry
-    subgraph JVM [Keel 实例 · 同一 JVM]
-        Entry[调用入口与权限校验] --> Registry[本地 Agent 注册表]
-        Registry --> Runtime[Agent 执行引擎]
-        Loader[Koupleless 模块管理] --> A[模块 A · 独立 Spring 容器]
-        Loader --> B[模块 B · 独立 Spring 容器]
-        A -->|发现并绑定| Registry
-        B -->|发现并绑定| Registry
-        Runtime -->|调用已绑定的 Java 接口| A
-        Runtime -->|调用已绑定的 Java 接口| B
-        Runtime --> Default[默认记忆、上下文、模型与工具能力]
-    end
-    Runtime -->|会话、消息与任务| DB
-    Default -->|记忆与快照| DB
-    Runtime -->|进度与结果| App
+flowchart TD
+    F[Run 开始时由 HookFinder 发现实现]
+    F -->|同 JVM| L[按 Agent 取本地实现]
+    F -->|跨 JVM| R[调用一次 Describe]
+    R --> P[HookProxyFactory 生成远程代理]
+    L --> T[本次 Run 的 Hook 表]
+    P --> T
+    T --> H{到达节点并查表}
+    H -->|未命中| D[执行默认逻辑]
+    H -->|命中| I[HookInvoker 调用对象或代理]
+    I --> V[校验返回动作]
+    V --> N[推进 ReAct 循环]
+    D --> N
 ```
 
-[Koupleless](https://github.com/koupleless/koupleless) 管理模块装载、启动和卸载。每个业务模块有独立的 ClassLoader 和 SpringContext。Keel 管理 Agent 身份、发布记录、Bean 绑定、流量切换和运行数据。一个基座实例可以装载多个部门模块，一个模块可以提供多个 Agent。
+### 同 JVM 通过 Spring 或 Java SPI 发现
 
-| 通信场景 | 方式 | 传递的信息 |
-| --- | --- | --- |
-| 申请与授权 | 控制台或 HTTPS 管理 API | 可信操作者身份、所属部门、名称、描述和授权关系 |
-| 提交发布 | CI 或控制台调用管理 API | 环境、配置版本或制品引用、摘要、Agent 与模块内入口的绑定 |
-| 部署模块 | 发布系统调用 Koupleless 部署能力 | Ark Biz JAR、模块名称和版本、目标实例 |
-| 注册与执行 | 同 JVM 生命周期通知、跨模块服务发现和 Java 方法调用 | 模块名、版本、Bean 名及共享接口引用 |
-| 业务调用 | 目标为 Client SDK / gRPC，保留 HTTP/SSE 适配 | 四个业务参数。凭证、幂等标识和追踪信息由传输层处理 |
+1. 应用在构建时引入共享接口和业务实现，启动时由 SDK **发现实现**。Spring 应用按接口类型查找 Bean。普通 Java 应用可在 `META-INF/services/<接口全限定名>` 声明实现类，由 `ServiceLoader` 使用应用的 ClassLoader 加载。Keel 不接收、托管或动态加载部门 JAR。
+2. SDK 按 `agentId` 和 Hook 类型**建立本地索引**。同一 Agent 的同一节点有多个实现时，启动即报告冲突。`executeTool` 还按工具名区分实现。不同 Agent 的同名 Hook 互不影响。
+3. `HookFinder` 从索引取出当前 Agent 的实现。`HookInvoker` 在工作线程中**直接调用**该对象，传入本轮 `ExecutionContext` 和阶段输入。循环内无需扫描、反射查找或 RPC。共享 Bean 不保存本轮消息等可变状态。
 
-业务应用可独立部署。只有需要在基座中运行的扩展代码才打成模块。模块与基座共享 JVM 资源，类加载隔离无法阻止失控线程或内存耗尽。平台只加载经过授权和校验的内部制品，外部客户通过上层业务应用访问。
-
-## 1. 申请稳定的 agentId
-
-部门开发者使用企业身份登录控制台，选择有创建权限的部门，填写名称和描述。控制台与自动化脚本使用同一个管理接口。
-
-```http
-POST /api/keel/agents
-Authorization: Bearer <developer-token>
-Content-Type: application/json
-
-{
-  "departmentId": "team-17",
-  "name": "写作助手",
-  "description": "根据业务方提供的内容生成和修改文本"
-}
-```
-
-Keel 校验操作者在该部门的创建权限，生成全局唯一 ID，持久化 Agent 归属和创建记录，返回以下结果。
-
-```json
-{
-  "agentId": "agt_8f3a2c91",
-  "status": "CREATED"
-}
-```
-
-业务方将返回的 ID 保存到应用配置和发布配置中，后续也可从控制台查回。展示名称、Bean 名、模块名和版本都可以调整，`agentId` 在升级和回滚时保持稳定。持有 ID 不代表具有发布权或调用权。
-
-## 2. 定义 Agent
-
-### 使用基座默认能力
-
-业务方填写系统提示词并选择有权使用的模型。发布配置时，基座为该 ID 构建默认 Agent 实例，完成与模块相同的注册和就绪检查。以下为首次发布的示例。
-
-```http
-POST /api/keel/releases
-Authorization: Bearer <publisher-token>
-Content-Type: application/json
-
-{
-  "environment": "test",
-  "agentId": "agt_8f3a2c91",
-  "config": {
-    "systemPrompt": "依据给定事实起草简洁、准确的文本。",
-    "model": "default"
-  }
-}
-```
-
-### 按需提供 Java 扩展
-
-需要自定义行为时，业务方创建 Koupleless 模块，依赖由基座提供的 `keel-api`。共享接口和跨模块传递的数据类型由基座统一加载，模块构建时排除重复副本。部门内部的实现类和私有依赖留在模块内。
-
-下面沿用已申请的写作助手，只替换推理上下文。模块声明稳定的 Bean 名，平台 ID 由发布配置绑定，代码中无需硬编码。
+本地实现随 Keel 应用一起部署。由 Spring 扫描或显式导入实现类，配置 `keel.hooks.agent-id` 指定默认 Agent。一个应用提供多个 Agent 时，在各自的 Hook 上覆写 `agentId()`。以下示例使用业务方已有的 `FinanceModel`，同一实现也可放到独立的业务进程中。
 
 ```java
-@Component("writingAgent")
-public final class WritingAgent extends AbstractAgent {
+@Component
+record FinanceModelHook(FinanceModel model) implements BeforeLLMHook {
     @Override
-    public String systemPrompt() {
-        return "依据给定事实起草简洁、准确的文本。";
-    }
-
-    @Override
-    public List<AgentMessage> context(AgentTurnContext ctx, List<AgentMessage> messages) {
-        var view = new ArrayList<>(messages);
-        view.add(0, AgentMessage.system("保留原文中的日期和数字。"));
-        return view;
+    public HookReply execute(ExecutionContext ctx, ModelInput input) {
+        return KeelHooks.model(model.infer(ctx, input)); // SKIP + ModelResult
     }
 }
 ```
 
-| 能力 | 默认行为 | 业务方可替换的部分 |
-| --- | --- | --- |
-| Memory | 召回已确认事实，保存待确认候选 | `memory()` 中的召回和提议策略 |
-| Context | 根据历史、事实和本轮消息生成推理输入 | `context()` 筛选、重排或压缩本次输入 |
-| Messages | 基座保存消息并检查版本 | 生命周期钩子通过 `MessageOperations` 受控操作消息 |
-| Tools、MCP、Skill | 使用已配置和获授权的能力 | `tools()`、`mcpSubscriptions()`、`skills()` |
-| 模型与单步行为 | 由基座执行模型和工具循环 | `model()`、`nextStep()`、`afterModel()` |
+普通 Java 应用可将实现类全名写入 `META-INF/services/com.keel.client.BeforeLLMHook`。SPI 实现须提供公开的无参构造方法。每个实现只选一种加载方式，避免重复绑定。入口见 [KeelHooks](keel-client/src/main/java/com/keel/client/KeelHooks.java)。
 
-扩展只影响对应 Agent。基座始终校验调用者身份、资源授权、数据归属和运行限制。Agent Bean 可并发复用，用户会话数据通过本轮上下文和基座存储访问，避免保存在实例字段里。
+### 跨 JVM 通过 gRPC 发现和调用
 
-## 3. 构建并提交发布
+1. **业务服务启动时**，SDK 在业务进程内按相同规则收集 Hook，自动暴露 [`Hooks.Describe` 和 `Hooks.Invoke`](keel-api/src/main/proto/hooks.proto)，处理序列化和服务间鉴权。业务方无需编写 gRPC 服务或上报实例。服务寻址和负载均衡交给部署环境，Keel 不维护实例目录、租约或心跳。
+2. **Run 开始时**，Keel 固定本轮发布版本，向绑定的服务发起一次 `Describe`。SDK 返回协议版本、实现的 Hook 和工具名。若一个服务承载多个 Agent，发现请求通过 RPC 元数据指定目标 `agentId`，SDK 只返回该 Agent 的能力。发现过程不传递用户消息，也不执行业务 Hook。
+3. `HookFinder` 校验契约和所需工具后，`HookProxyFactory` 仅为已实现的节点**创建代理**，写入本轮 Hook 表。发现结果不写入发布记录，下一轮重新发现。路由到同一服务版本的副本须提供一致的能力。
+4. **节点命中时**，`HookInvoker` 调用代理。代理将执行上下文和阶段输入封装为 `HookRequest`，通过 `Invoke` 发给 SDK。SDK 按 Agent 和节点分发给业务实现，返回 `HookReply`。Keel 校验结果并决定下一步。
+5. **Run 结束时**，Keel 释放本轮代理和上下文。业务方在原服务绑定下增删可选 Hook 后，新 Run 自动获取变化，无需重新发布 Agent 或重启 Keel。
 
-业务方按 [Koupleless 模块开发指南](https://koupleless.io/docs/quick-start/module_dev/) 配置模块启动类、模块名、版本和构建插件。在模块工程执行以下命令。
+例如，业务方只实现了 `beforeLLM`，一次 Run 经过三次推理。跨 JVM 共发起 **1 次 `Describe` 和 3 次 `Invoke`**，其余节点不产生 Hook RPC。同 JVM 的 Hook RPC 总数为零。
+
+**只有明确缺少可选实现时，才跳过该 Hook。** 发现失败、契约不兼容、必需的工具缺失、调用失败或返回非法动作时，本轮终止并记录原因。自定义模型失败时禁止自动转发给默认模型。工具执行超时后不自动重试，避免重复产生副作用。
+
+### 远程服务配置
+
+业务方在 Spring Boot 后端配置以下属性，SDK 自动启动 [HookService](keel-client/src/main/java/com/keel/client/HookService.java)。同 JVM 模式只需配置 Agent 归属，不设置监听端口。
+
+```properties
+keel.hooks.agent-id=agt_demo
+keel.hooks.port=9443
+keel.hooks.version=1
+keel.hooks.token=${KEEL_CALLBACK_TOKEN}
+keel.hooks.cert=/etc/keel/cert.pem
+keel.hooks.key=/etc/keel/key.pem
+```
+
+- 业务服务生成独立的回调令牌（如 `openssl rand -hex 32`）。管理员用 `PUT /api/keel/admin/hook-services` 提交 `departmentId`、`hookAddress`、`serviceVersion` 和 `token`。Keel 按环境、部门、地址和版本加密保存回调凭证。令牌不进入发布体或 Query。
+- 本机开发可省略证书与私钥，地址须为 `127.0.0.1:端口`。其他地址使用 TLS，Keel 须信任业务服务证书。Keel 自身跨主机提供 Query 时也要配置 `KEEL_GRPC_BIND`、`KEEL_GRPC_CERT` 和 `KEEL_GRPC_KEY`。
+- 普通 Java 服务可通过 `KeelHooks.discover(agentId)` 加载 SPI，再创建 `new HookService(hooks, port, version, token, certFile, keyFile)`。应用退出时关闭该服务。
+
+## ReAct 循环与 Hook 契约
+
+每个 Run 持有独立的 `ExecutionContext`，包含三个业务 ID、`requestId`、`runId`、`traceId`、发布版本、步数和剩余时间。Hook 只读取执行标识和本阶段输入。Keel 控制步数、工具分发、隔离策略和最终提交。
+
+| 执行阶段 | Hook | 业务方可以做什么 |
+|---|---|---|
+| 开始 | `onRunStart` | 为本轮追加系统指令 |
+| 记忆召回 | `beforeRecall` / `afterRecall` | 提供长期记忆或过滤召回结果，保留会话历史 |
+| 每步准备 | `buildContext` | 整理消息、应用 Skill |
+| 模型调用 | `beforeLLM` / `afterLLM` | 调整输入、提供自有模型结果或修改输出 |
+| 工具调用 | `beforeTool` / `executeTool` / `afterTool` | 调整请求、执行部门工具或 MCP、整理结果 |
+| 收尾 | `onRunFinish` / `beforeMemoryWrite` | 整理最终回答，提交或丢弃长期记忆提案 |
+
+`CONTINUE` 沿用当前输入，`MODIFY` 替换阶段数据，`SKIP` 按契约提供替代结果或跳过写入提案。开始、召回、上下文和模型阶段还可返回 `TERMINATE` 与回答，提前进入收尾。动作和返回值必须匹配当前阶段。
+
+- **调用模型时**，`beforeLLM` 返回 `SKIP + ModelResult` 时跳过当步默认模型。自有模型和默认模型的输出都经过 `afterLLM` 和校验。没有工具请求时，循环进入收尾。
+- **执行工具前**，Keel 校验工具范围和参数。`beforeTool` 改写请求后保留调用 ID 并重新校验，不能降低隔离要求。同一 Run 内拒绝重复的工具调用 ID。基座分发默认工具，部门工具必须由 `executeTool` 返回 `SKIP + toolResult`。`afterTool` 处理后的结果按调用 ID 追加到消息，下一步从 `buildContext` 开始。
+- **需要用户补充信息时**，把追问作为正常回答写入会话，本轮以 `SUCCESS` 结束。业务端处理输入或人工审批，再用原 `sessionId` 发起新 Query。Keel 不保留待恢复的执行位置。
+
+发布部门工具时在 `tools` 中声明 `name`、`description`、`inputSchema`，实现 [ExecuteToolHook](keel-client/src/main/java/com/keel/client/ExecuteToolHook.java) 的 `name()` 和 `execute(...)`。带 `mcpCode` 的工具还需管理员通过 `PUT /api/keel/admin/agents/{agentId}/governance` 设置 `grantedMcps`。只有管理员可发布启用 `config.sandboxShell` 的版本。
+
+## 运行边界
+
+### 身份与数据隔离
+
+业务后端负责终端用户的身份认证、Agent 访问权限和业务数据授权。Keel 直接使用业务后端传入的 `userId` 定位数据，不查询用户目录或校验登录态。服务间鉴权和发布权限独立处理。禁止 Agent 互调和跨部门直接复用业务实现。
+
+| PostgreSQL 中的数据 | 定位方式 |
+|---|---|
+| Agent 配置、服务绑定与工具范围 | `agentId` 定位当前发布版本 |
+| 长期记忆 | `agentId + userId`，同一 Agent 下跨会话复用 |
+| 短期上下文与消息 | `agentId + userId + sessionId`，只读取完整组合对应的会话 |
+| 运行记录与关键事件 | `runId` 定位一次执行，`traceId` 关联跨服务链路 |
+
+### 执行与回收
+
+会话不绑定基座实例、线程或容器。预热线程池承接 Run，线程和队列均饱和时快速拒绝。普通问答和远程 Hook 无需容器。仅在执行需隔离的脚本时申请沙箱，用后释放，沙箱不可用时禁止降级到宿主机。取消或超时向在途 RPC 和沙箱操作传播。
+
+每个 Run 从 `RUNNING` 进入 `SUCCESS`、`FAILED`、`CANCELLED` 或 `TIMEOUT` 之一。进程异常退出后，任意实例可在截止时间到期时回收遗留 Run。通过 `POST /api/keel/agent/stop?taskId=...` 取消运行，跨实例取消由执行方定期检查数据库状态。允许丢失未提交的中间结果，不重放中断的循环。
+
+### 链路监督
+
+Keel 仅在 Run 开始与结束、模型调用、工具执行和记忆写入等关键节点持久化摘要，记录阶段、耗时、结果状态及适用的模型来源、Token 用量或工具名。排队、召回、上下文构建和普通 Hook 的耗时与结果通过 OpenTelemetry 追踪。事件队列有界，异步批量写入。队列满或写入失败时可能丢失轨迹，不影响会话提交。轨迹不记录消息正文、工具原始参数或凭证。
+
+## 从旧版升级
+
+先停止旧进程，在原 PostgreSQL 库执行一次 [升级脚本](deploy/upgrade-hooks.sql)，再启动新基座。脚本保留会话、记忆和历史发布记录，将未结束的旧任务标为失败。默认模式可继续使用，旧远程绑定需要按新地址重新发布。业务方需更新 SDK，换用部门服务令牌。新数据库无需运行该脚本。
+
+## 本地验证
+
+使用 JDK 17 和 Docker Compose。集成测试使用临时 PostgreSQL schema 和测试模型，无需外部模型密钥。
 
 ```sh
-mvn clean package
+docker compose up -d --wait postgres
+./mvnw clean verify
+
+# 可选，验证真实容器沙箱
+docker pull alpine:3.21
+./mvnw clean verify -Dkeel.docker.tests=true
 ```
 
-构建产物示例为 `target/writing-module-1.1.0-ark-biz.jar`。CI 将产物上传到内部制品仓库，记录不可变的制品地址和 SHA-256 摘要，再向 Keel 提交发布单。
-
-```http
-POST /api/keel/releases
-Authorization: Bearer <publisher-token>
-Content-Type: application/json
-
-{
-  "environment": "test",
-  "moduleName": "writing-module",
-  "moduleVersion": "1.1.0",
-  "artifact": "repo://team-17/writing-module/1.1.0/writing-module-1.1.0-ark-biz.jar",
-  "sha256": "<构建产物的完整 SHA-256 摘要>",
-  "bindings": [
-    { "agentId": "agt_8f3a2c91", "beanName": "writingAgent" }
-  ]
-}
-```
-
-同一模块提供多个 Agent 时，为每个 Agent 分别申请 ID，在 `bindings` 中逐项声明。基座按模块名、版本和 Bean 名查找实现，只注册清单内的入口。发布者必须有权更新全部目标 ID，不能通过重名 Bean 接管其他部门的 Agent。
-
-平台校验发布权限、环境、制品来源、摘要、模块元数据和共享 API 兼容性后，创建发布记录。两种发布方式均返回独立的 `releaseId`，以下以模块升级为例。
-
-```json
-{
-  "releaseId": "rel_102",
-  "status": "DEPLOYING"
-}
-```
-
-本地开发时，已配置的 Koupleless 基座可以使用 [arkctl 部署命令](https://koupleless.io/docs/tutorials/build_and_deploy/)验证模块装载。
+本地启动前设置 `KEEL_ADMIN_TOKEN` 和 `KEEL_MASTER_KEY`。首次可分别用 `openssl rand -hex 32` 和 `openssl rand -base64 32` 生成，已有加密凭证的环境须复用原主密钥。使用默认模型时配置 `KEEL_MODEL_URL`、`KEEL_MODEL` 和 `KEEL_MODEL_KEY`。
 
 ```sh
-arkctl deploy target/writing-module-1.1.0-ark-biz.jar
+java -jar keel-server/target/keel-server-0.1.0.jar
 ```
 
-该命令只验证模块部署。完成 Agent 注册还需要有效绑定、授权与就绪检查。生产发布由平台跟踪目标实例和版本，避免直接安装绕过发布记录。
-
-## 4. 自动注册与发布验收
-
-```mermaid
-sequenceDiagram
-    participant D as 部门或 CI
-    participant C as Keel 管理接口
-    participant K as Koupleless
-    participant R as 实例注册表
-    participant T as 调用路由
-    D->>C: 申请 Agent
-    C-->>D: agentId · CREATED
-    D->>C: 提交制品、版本和绑定清单
-    C-->>D: releaseId · DEPLOYING
-    C->>K: 在目标实例安装模块
-    K-->>R: 模块启动完成
-    R->>R: 发现 Bean、校验契约、登记候选实例
-    R-->>C: 上报版本及就绪检查结果
-    alt 满足发布条件
-        C->>T: 启用已就绪的新版本实例
-        T-->>C: 路由生效
-        C-->>D: 查询发布结果 · READY
-    else 安装或检查失败
-        C-->>D: 查询失败原因 · FAILED
-    end
-```
-
-1. **安装模块**。Koupleless 初始化模块的类加载器和 Spring 容器。Keel 在模块启动完成后处理该版本的绑定清单。
-2. **发现实现**。基座通过跨模块服务发现机制（如 `SpringServiceFinder`）按模块及版本查找共享 Agent 接口的实现，再按 Bean 名匹配。缺失、歧义、接口不兼容或归属冲突都应阻止上线。
-3. **登记实例**。数据库保存期望版本和发布记录。每个 JVM 的本地注册表保存 `agentId + releaseId` 对应的 Java 实例引用。新版本先作为候选登记，不覆盖正在服务的版本。
-4. **校验并接流量**。检查必需配置、模型和工具授权，执行最小探测。单机确认本机可用后启用路由，多实例只将请求发给目标版本已就绪的节点。切换成功后发布状态更新为 `READY`。
-
-**业务方以发布结果和实际可调用性验收。** 查询 `GET /api/keel/releases/rel_102`，确认目标环境、Agent ID 和生效版本均符合预期，再用已获授权的测试身份发起一次请求。
-
-```json
-{
-  "releaseId": "rel_102",
-  "environment": "test",
-  "status": "READY",
-  "moduleVersion": "1.1.0",
-  "agentIds": ["agt_8f3a2c91"],
-  "readyInstances": 2,
-  "targetInstances": 2
-}
-```
-
-`CREATED` 表示身份已分配。`DEPLOYING`、`READY` 和 `FAILED` 描述某一次发布。首次发布失败时该 Agent 暂不可调用。升级失败时已有可用版本继续服务，业务方按 `releaseId` 查看失败实例、阶段及原因。
-
-## 5. 调用 Agent
-
-调用方在 SDK 初始化时配置基座地址和应用凭证。代用户调用时，基座校验可信用户身份与应用委托范围。每轮调用只传以下四项。
-
-| 参数 | 来源 | 用途 |
-| --- | --- | --- |
-| `userId` | 业务应用或企业身份系统 | 标识最终用户，必须与可信身份匹配 |
-| `agentId` | Keel 创建 Agent 时返回 | 查找有权访问的 Agent 和当前生效版本 |
-| `sessionId` | 业务方 | 决定哪些轮次共享会话历史，基座无需理解其业务含义 |
-| `query` | 业务方准备的最终文本 | 可以是用户原话，也可以包含已筛选的参考资料和约束 |
-
-```java
-String agentId = "agt_8f3a2c91";  // 实际从应用配置读取
-String facts = "接口联调完成，下周一开始试运行。";
-String query = "请用两句话说明本周进展。参考资料：" + facts;
-
-client.query("u-17", agentId, "draft-8", query);
-client.query("u-17", agentId, "draft-8", "改成一句话。");
-client.query("u-17", agentId, "draft-9", "写一份新员工欢迎信。");
-```
-
-前两轮共享历史，第三轮开启独立会话。基座不解析资料的业务结构，也无需根据会话 ID 向上层反查资源。业务方负责把结果交给用户，并决定原始输入、引用和会话标题如何展示。
-
-SDK 为每次逻辑提交生成 `requestId`，网络重试复用同一标识。基座生成 `taskId` 用于取消和恢复。两者属于执行控制信息，不增加业务方法的参数。
-
-### 一轮请求如何执行
-
-1. 入口确认身份、Agent 访问权和目标版本，从就绪节点的注册表取得实例。本轮固定使用该版本。
-2. 基座校验会话归属与请求幂等性，加载近期消息和已确认记忆。上一轮结束后，业务方无需保持连接或重新发送完整历史。
-3. 执行引擎调用 Agent 的上下文、模型和工具策略。未覆盖的能力沿用基座默认实现。业务方预先准备的 query 直接作为本轮输入。
-4. 基座保存执行消息、记忆候选、回答和任务终态，将进度与结果返回调用方。涉及外部写操作的工具需自行保证重试安全。
-
-## 数据、权限与版本边界
-
-| 数据 | 归属与生命周期 |
-| --- | --- |
-| 业务资源、原始输入、产品会话属性 | 业务应用管理，进入 query 前完成授权和筛选 |
-| Agent 身份、归属、授权和发布记录 | 基座数据库持久化，升级或回滚不变更 Agent ID |
-| 模块 JAR | 制品仓库按版本及摘要保存，基座重启时按生效发布记录重新装载 |
-| Agent Bean 和运行中的调用 | JVM 内保存。节点重启后重新发现并通过就绪检查才可接流量 |
-| 长期记忆 | 默认按 `userId + agentId` 隔离，可跨会话召回，候选经确认后生效 |
-| 消息与会话上下文 | 按 `userId + agentId + sessionId` 恢复，不跨会话复用历史 |
-| 模型输入 | 每次推理临时生成，裁剪不改变原始消息 |
-
-**最终 query 会进入消息历史。** 上层应用应在提交前移除不允许留存的资料。关闭长期记忆提议仍会保存本轮消息。部门通过受控 API 操作消息和记忆，无需基座数据库账号。
-
-创建、发布和使用 Agent 分别授权。平台校验身份、工具授权、数据范围和资源上限，部门负责业务对象权限。配置默认能力或替换 Java 策略均不能绕过平台检查。
-
-### 升级、回滚和下线
-
-- **升级**时为原 `agentId` 创建新发布，候选版本通过检查后切换新请求。等待旧版在途请求结束，再解除注册表引用、释放线程与资源、卸载旧模块。
-- **回滚**时选取上一份可信配置或制品，重新执行安装、校验与路由切换。已提交的业务操作和持久化消息不随代码回滚。
-- **下线**时先停止接收新请求，再处理在途任务。一个模块承载多个 Agent 时，确认其他 Agent 都不再引用该版本后才能卸载。数据保留与删除按独立规则处理。
-
-## 当前实现与迁移验收
-
-当前仓库可在 JDK 17 下通过 `./mvnw clean verify` 验证已有代码。以下实现可作为迁移基础。
-
-| 代码入口 | 当前行为 |
-| --- | --- |
-| [HTTP 入口](keel-server/src/main/java/com/keel/AgentController.java) · [请求服务](keel-server/src/main/java/com/keel/AgentStreamService.java) | `POST /api/keel/agent/ask` 从凭证解析用户，接收 `agentId`、`question` 和调用方生成的 `requestId`。首轮返回 `conversationId`，续聊时回传。整段输入去除首尾空白后长度上限为 4000 |
-| [执行引擎](keel-server/src/main/java/com/keel/HostedAgentExecutionEngine.java) · [输入预算](keel-server/src/main/java/com/keel/ModelInput.java) | 默认工具步数为 4。推理前按 UTF-8 字节检查消息及工具定义，默认上限 64000 字节，优先移除较早的完整轮次 |
-| [记忆引擎](keel-server/src/main/java/com/keel/memory/DefaultMemoryEngine.java) · [记忆存储](keel-server/src/main/java/com/keel/memory/MemoryStore.java) | 默认预选最近 6 轮、最多 10000 字节的历史，支持事实确认和版本检查 |
-| [运行表](keel-server/src/main/resources/runtime.sql) · [记忆表](keel-server/src/main/resources/memory.sql) · [配置](keel-server/src/main/resources/application.properties) | 基座独立数据源。默认使用本地 H2，可配置 PostgreSQL |
-
-当前同一会话已有运行任务时，新提交返回 409。活动连接、取消和进度快照依赖当前 JVM。多实例下需要明确任务归属、跨实例续传与故障接管，不能仅靠共享数据库实现。
-
-迁移应优先验证以下场景。
-
-1. 在当前 JDK 和 Spring Boot 版本上验证 Koupleless 启动、跨模块接口类型一致性、服务发现、卸载及重新装载。
-2. 申请一个 ID，发布默认配置，再用同一 ID 绑定模块。验证越权发布、错误摘要和缺失 Bean 均无法接流量。
-3. 同一模块发布两个 Agent，验证调用权限、记忆范围和会话隔离。单独下线一个 Agent 后，另一个仍可调用。
-4. 并发请求期间升级和回滚，验证旧请求完成、新请求按版本路由、失败发布不影响当前版本。重启实例后检查绑定能否恢复。
-5. 在目标数据库和模型上验证跨实例任务恢复、取消、重试与资源释放，记录并发吞吐、首响应延迟和拒绝率。
+默认 HTTP 监听 `127.0.0.1:8088`，gRPC 监听 `127.0.0.1:9095`。可访问[健康检查](http://127.0.0.1:8088/api/keel/health)。如需查看追踪和指标，先执行 `docker compose --profile observe up -d --wait`，启动 Server 前设置 `KEEL_OTLP_URL=http://127.0.0.1:14318`，再打开 [Grafana](http://127.0.0.1:13000)。

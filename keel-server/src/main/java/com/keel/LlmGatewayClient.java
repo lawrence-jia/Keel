@@ -1,11 +1,11 @@
 package com.keel;
 
+import com.keel.runtime.ModelBudget;
+
 import com.keel.GlobalErrors.BizException;
-import com.keel.protocol.ToolDescriptor;
-import com.keel.sdk.AgentMessage;
-import com.keel.sdk.AgentMessage.Role;
-import com.keel.sdk.AgentMessage.ToolCall;
-import com.fasterxml.jackson.core.type.TypeReference;
+import com.keel.api.ToolDescriptor;
+import com.keel.api.AgentMessage;
+import com.keel.api.AgentMessage.ToolCall;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.beans.factory.annotation.Value;
@@ -25,9 +25,12 @@ import java.util.*;
  */
 @Component
 public class LlmGatewayClient implements LlmClient {
+    @Override public boolean configured() { return !endpoint.isBlank() && !modelName.isBlank(); }
 
     private final String endpoint;
     private final String apiKey;
+    private final String alias;
+    private final CredentialStore credentials;
     private final String modelName;
     private final ObjectMapper mapper;
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
@@ -36,8 +39,11 @@ public class LlmGatewayClient implements LlmClient {
             @Value("${keel.model-url:}") String endpoint,
             @Value("${keel.model-key:}") String apiKey,
             @Value("${keel.model:}") String modelName,
-            ObjectMapper mapper
+            @Value("${KEEL_MODEL_CREDENTIAL:}") String alias,
+            CredentialStore credentials, ObjectMapper mapper
     ) {
+        this.credentials = credentials;
+        this.alias = alias;
         this.endpoint = endpoint == null ? "" : endpoint.trim();
         this.apiKey = apiKey == null ? "" : apiKey.trim();
         this.modelName = modelName == null ? "" : modelName.trim();
@@ -53,14 +59,15 @@ public class LlmGatewayClient implements LlmClient {
         body.put("model", modelName);
         body.put("temperature", 0);
         body.put("max_tokens", 1500);
-        body.putAll(ModelInput.payload(mapper, messages, tools));
+        body.putAll(ModelBudget.payload(mapper, messages, tools));
 
         HttpRequest.Builder req = HttpRequest.newBuilder(URI.create(endpoint))
                 .timeout(timeout)
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(mapper.writeValueAsString(body)));
-        if (!apiKey.isEmpty()) {
-            req.header("Authorization", "Bearer " + apiKey);
+        String key = alias.isBlank() ? apiKey : credentials.resolve("model",alias);
+        if (!key.isEmpty()) {
+            req.header("Authorization", "Bearer " + key);
         }
 
         HttpResponse<String> resp = http.send(req.build(), HttpResponse.BodyHandlers.ofString());
@@ -82,7 +89,8 @@ public class LlmGatewayClient implements LlmClient {
                 }
             }
         }
-        return new LlmReply(content, List.copyOf(calls));
+        return new LlmReply(content, List.copyOf(calls), root.path("usage").path("prompt_tokens").asLong(),
+                root.path("usage").path("completion_tokens").asLong());
     }
 
 }

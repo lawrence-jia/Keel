@@ -1,483 +1,302 @@
 package com.keel;
 
-import com.keel.AuthGuard.AuthUser;
 import com.keel.GlobalErrors.BizException;
 import com.keel.HostedAgentExecutionEngine.HostedExecutionResult;
 import com.keel.ServerlessRegistryService.AgentRecord;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import io.grpc.Context;
-import org.springframework.dao.DataIntegrityViolationException;
+import com.keel.ServiceAccess.Caller;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
-import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
-import java.io.IOException;
-import java.sql.Timestamp;
-import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.*;
 
 @Service
 public class AgentStreamService {
-    private static final long DEADLINE_MS = 45_000L;
+    public interface Events {
+        void send(String type, Object data);
+        void complete();
+        void onDisconnect(Runnable action);
+    }
 
-    public record AskInput(String question, String agentId, String conversationId,
-                           String requestId, Map<String, String> attributes) {}
+    public record AskInput(String userId, String question, String agentId, String requestId, String sessionId) {}
 
-    private static final class ActiveTask {
-        final String taskId;
-        final String userId;
-        final AuthUser user;
+    private final class Run implements Runnable {
+        final String id = "task-" + UUID.randomUUID();
+        final String messageId = UUID.randomUUID().toString();
+        final long queued = System.nanoTime();
+        final long deadline = System.currentTimeMillis() + deadlineMs;
         final AgentRecord agent;
-        final String conversationId;
-        final String userMessageId;
-        final String assistantMessageId;
-        final Map<String, String> attributes;
-        final String question;
-        final long deadlineAt;
-        final Context.CancellableContext rpc = Context.ROOT.withCancellation();
+        final AskInput input;
+        volatile Events stream;
+        Thread runner;
+        boolean done;
+        Telemetry.Run trace;
 
-        final Object lock = new Object();
-        SseEmitter emitter;
-        String stage = "understand";
-        String answer = "";
-        List<Map<String, Object>> sources = List.of();
-        String terminalStatus;
-        String errorMessage;
-
-        ActiveTask(String taskId, AuthUser user, AgentRecord agent, String conversationId, String userMessageId,
-                   String assistantMessageId, Map<String, String> attributes, String question,
-                   long deadlineAt, SseEmitter emitter) {
-            this.taskId = taskId;
-            this.userId = user.userId();
-            this.user = user;
+        Run(AgentRecord agent, AskInput input, Events stream) {
             this.agent = agent;
-            this.conversationId = conversationId;
-            this.userMessageId = userMessageId;
-            this.assistantMessageId = assistantMessageId;
-            this.attributes = attributes;
-            this.question = question;
-            this.deadlineAt = deadlineAt;
-            this.emitter = emitter;
+            this.input = input;
+            this.stream = stream;
+        }
+
+        synchronized void send(String kind, Object data) {
+            var target = stream;
+            if (!done && target != null) target.send(kind,data);
+        }
+
+        @Override public void run() {
+            try {
+                synchronized (this) {
+                    if (done) return;
+                    runner = Thread.currentThread();
+                    trace = telemetry.start(id,agent.releaseId());
+                    if (db.update("UPDATE t_keel_run SET trace_id=? WHERE id=? AND status='RUNNING'",trace.traceId,id) == 0) {
+                        observeTerminal(this);
+                        return;
+                    }
+                    trace.queued(queued);
+                }
+                send("meta",Map.of("conversationId",input.sessionId(),"taskId",id,"messageId",messageId,"traceId",trace.traceId));
+                registry.requireEnabled(agent);
+                var output = engine.execute(input.userId(),agent,input.sessionId(),input.requestId(),
+                        input.question(),deadline,trace,stage -> send("progress",Map.of("stage",stage)));
+                complete(this,output);
+            } catch (BizException ex) {
+                fail(this,"FAILED",ex.code(),ex.getMessage());
+            } catch (TimeoutException | java.net.http.HttpTimeoutException ex) {
+                fail(this,"TIMEOUT","TIMEOUT","运行超时");
+            } catch (Exception ex) {
+                fail(this,"FAILED","EXECUTION_FAILED","执行失败，请查看运行轨迹");
+            } finally {
+                synchronized (this) { runner = null; }
+                active.remove(id,this);
+            }
         }
     }
 
-    private final JdbcTemplate jdbc;
+    private final JdbcTemplate db;
     private final TransactionTemplate tx;
-    private final ObjectMapper mapper;
-    private final ServerlessRegistryService registry;
     private final HostedAgentExecutionEngine engine;
-    private final ExecutorService executor;
-    private final ConcurrentMap<String, ActiveTask> activeTasks = new ConcurrentHashMap<>();
+    private final ServerlessRegistryService registry;
+    private final Telemetry telemetry;
+    private final ThreadPoolExecutor executor;
+    private final long deadlineMs;
+    // Only for cancelling in-flight work. No session state or routing depends on this map.
+    private final ConcurrentMap<String,Run> active = new ConcurrentHashMap<>();
 
-    public AgentStreamService(JdbcTemplate jdbc, TransactionTemplate tx, ObjectMapper mapper,
-                              ServerlessRegistryService registry, HostedAgentExecutionEngine engine,
-                              ExecutorService executor) {
-        this.jdbc = jdbc;
-        this.tx = tx;
-        this.mapper = mapper;
+    AgentStreamService(JdbcTemplate db, TransactionTemplate tx, HostedAgentExecutionEngine engine,
+                       ThreadPoolExecutor executor, ServerlessRegistryService registry, Telemetry telemetry,
+                       @Value("${keel.deadline-ms:45000}") long deadlineMs) {
         this.registry = registry;
+        this.telemetry = telemetry;
+        this.db = db;
+        this.tx = tx;
         this.engine = engine;
         this.executor = executor;
+        this.deadlineMs = deadlineMs;
     }
 
-    public SseEmitter startAsk(AuthUser user, AskInput input) {
-        String question = input.question() == null ? "" : input.question().trim();
-        if (question.isEmpty() || question.length() > 4000) {
-            throw new BizException("问题不能为空且不能超过 4000 字符");
-        }
-        String requestId = input.requestId() == null ? "" : input.requestId().trim();
-        if (!requestId.matches("[a-zA-Z0-9_-]{1,58}")) {
-            throw new BizException("请求标识无效");
-        }
-
-        AgentRecord agent = registry.requireAuthorizedOnlineAgent(input.agentId(), user.userId());
-        Map<String, String> attrs = new LinkedHashMap<>();
-        if (input.attributes() != null) {
-            input.attributes().forEach((k, v) -> {
-                if (k != null && !k.isBlank() && v != null) attrs.put(k.trim(), v);
-            });
-        }
-        String scope = ServerlessRegistryService.computeScope(user.userId(), agent.agentId(), attrs.getOrDefault("scopeKey", ""));
-        String taskRequestId = "agent-" + requestId;
-        String fingerprint = LocalDirectory.hash(mapper.valueToTree(List.of(
-                scope, Objects.toString(input.conversationId(), ""), question, new TreeMap<>(attrs))).toString());
-
-        List<Map<String, Object>> existing = jdbc.queryForList(
-                "SELECT id, request_fingerprint FROM t_keel_run WHERE user_id = ? AND request_id = ?",
-                user.userId(), taskRequestId);
-        if (!existing.isEmpty()) {
-            String existingTaskId = String.valueOf(existing.get(0).get("id"));
-            String existingFp = String.valueOf(existing.get(0).get("request_fingerprint"));
-            if (!fingerprint.equals(existingFp)) {
-                throw new BizException(HttpStatus.CONFLICT, "A000409", "请求标识已用于其他问题");
-            }
-            return resume(user, existingTaskId);
-        }
-
-        long nowMs = System.currentTimeMillis();
-        long deadlineMs = nowMs + DEADLINE_MS;
-        Timestamp nowTs = Timestamp.from(Instant.ofEpochMilli(nowMs));
-        Timestamp deadlineTs = Timestamp.from(Instant.ofEpochMilli(deadlineMs));
-        boolean createConv = input.conversationId() == null || input.conversationId().isBlank();
-        String conversationId = createConv ? UUID.randomUUID().toString() : input.conversationId().trim();
-        if (!createConv && conversationId.length() > 64) {
-            throw new BizException("会话标识无效");
-        }
-        String userMsgId = UUID.randomUUID().toString();
-        String assistantMsgId = UUID.randomUUID().toString();
-        String taskId = "task-" + UUID.randomUUID();
-
-        try {
-            tx.executeWithoutResult(status -> {
-                if (createConv) {
-                    String title = question.length() > 60 ? question.substring(0, 60) : question;
-                    jdbc.update("""
-                            INSERT INTO t_keel_session(conversation_id, user_id, title, last_time, create_time, update_time)
-                            VALUES(?, ?, ?, ?, ?, ?)
-                            """, conversationId, user.userId(), title, nowTs, nowTs, nowTs);
-                } else {
-                    var owners = jdbc.queryForList(
-                            "SELECT user_id FROM t_keel_session WHERE conversation_id=? AND user_id=? FOR UPDATE",
-                            String.class, conversationId, user.userId());
-                    if (owners.isEmpty()) {
-                        throw new BizException(HttpStatus.NOT_FOUND, "A000404", "对话不存在");
-                    }
-                    jdbc.update("""
-                            UPDATE t_keel_run
-                            SET status = 'FAILED', error_code = 'TIMEOUT', error_message = '任务已超时',
-                                finished_at = ?, update_time = ?
-                            WHERE user_id = ? AND conversation_id = ? AND status = 'RUNNING' AND deadline_at < ?
-                            """, nowTs, nowTs, user.userId(), conversationId, nowTs);
-                    Integer runningCount = jdbc.queryForObject(
-                            "SELECT count(*) FROM t_keel_run WHERE user_id = ? AND conversation_id = ? AND status = 'RUNNING'",
-                            Integer.class, user.userId(), conversationId);
-                    if (runningCount != null && runningCount > 0) {
-                        throw new BizException(HttpStatus.CONFLICT, "A000409", "当前会话有正在进行的问答，请稍候或先停止");
-                    }
-                    jdbc.update("UPDATE t_keel_session SET last_time = ?, update_time = ? WHERE conversation_id = ? AND user_id = ?",
-                            nowTs, nowTs, conversationId, user.userId());
-                }
-
-                String insert = """
-                        INSERT INTO t_keel_message(id, conversation_id, role, content, create_time, update_time)
-                        VALUES(?, ?, ?, ?, ?, ?)
-                        """;
-                jdbc.update(insert, userMsgId, conversationId, "user", question, nowTs, nowTs);
-                jdbc.update(insert, assistantMsgId, conversationId, "assistant", "", nowTs, nowTs);
-                jdbc.update("""
-                        INSERT INTO t_keel_run(id, user_id, conversation_id, request_id, request_fingerprint, agent_id, scope,
-                                                user_message_id, assistant_message_id, status, deadline_at, finished_at, create_time, update_time)
-                        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, 'RUNNING', ?, NULL, ?, ?)
-                        """, taskId, user.userId(), conversationId, taskRequestId, fingerprint,
-                        agent.agentId(), scope, userMsgId, assistantMsgId, deadlineTs, nowTs, nowTs);
-            });
-        } catch (DataIntegrityViolationException dup) {
-            throw new BizException(HttpStatus.CONFLICT, "A000409", "请勿重复提交或并发发送消息");
-        }
-
-        SseEmitter emitter = new SseEmitter(DEADLINE_MS + 10_000L);
-        ActiveTask task = new ActiveTask(taskId, user, agent, conversationId, userMsgId, assistantMsgId,
-                attrs, question, deadlineMs, emitter);
-        activeTasks.put(taskId, task);
-        emitter.onCompletion(() -> detachEmitter(task, emitter));
-        emitter.onTimeout(() -> detachEmitter(task, emitter));
-        emitter.onError(err -> detachEmitter(task, emitter));
-
-        try {
-            executor.execute(() -> runTask(task, taskRequestId));
-        } catch (RejectedExecutionException busy) {
-            markFailed(task, "RESOURCE_EXHAUSTED", "智能推理队列已满，请稍后重试");
-            activeTasks.remove(taskId);
-            throw new BizException(HttpStatus.TOO_MANY_REQUESTS, "B000429", "智能推理队列已满，请稍后重试");
-        }
-        return emitter;
+    String createSession(Caller caller, String userId, String agentId) {
+        var agent = registry.requireActiveAgent(agentId,caller);
+        String id = "ses_" + UUID.randomUUID().toString().replace("-", "");
+        db.update("""
+                INSERT INTO t_keel_session(conversation_id,user_id,agent_id,title,last_time,create_time,update_time)
+                VALUES(?,?,?,'',now(),now(),now())
+                """, id, userId, agent.agentId());
+        return id;
     }
 
-    public void stop(AuthUser user, String taskId) {
-        if (taskId == null || taskId.isBlank()) throw new BizException("缺少 taskId");
-        ActiveTask task = activeTasks.get(taskId);
-        if (task != null) {
-            if (!user.userId().equals(task.userId)) throw new BizException(HttpStatus.FORBIDDEN, "A000403", "无权操作该任务");
-            cancelActiveTask(task);
+    void startAsk(Caller caller, AskInput input, Events stream) {
+        String question = Objects.toString(input.question(),"").trim();
+        if (question.isEmpty() || question.length() > 4000) throw new BizException("问题不能为空且不能超过 4000 字符");
+        String request = input.requestId() == null ? UUID.randomUUID().toString() : input.requestId();
+        if (!request.matches("[a-zA-Z0-9_-]{1,58}")) throw new BizException("请求标识无效");
+        if (input.sessionId() == null || input.sessionId().isBlank()) throw new BizException("缺少 sessionId");
+        var agent = registry.requireActiveAgent(input.agentId(),caller);
+        var run = new Run(agent,new AskInput(input.userId(),question,agent.agentId(),"agent-"+request,input.sessionId()),stream);
+        Map<String,Object> previous;
+        try {
+            previous = tx.execute(st -> begin(run));
+        } catch (DuplicateKeyException ex) {
+            throw conflict();
+        }
+        if (previous != null) {
+            String id = (String) previous.get("id");
+            String msg = (String) previous.get("assistant_message_id");
+            stream.send("meta", Map.of("taskId",id,"messageId",msg,"conversationId",input.sessionId()));
+            respond(stream,id,input.sessionId(),msg,(String)previous.get("status"),
+                    (String)previous.get("content"),(String)previous.get("error_message"));
             return;
         }
-        List<Map<String, Object>> rows = jdbc.queryForList(
-                "SELECT conversation_id, assistant_message_id, status FROM t_keel_run WHERE id = ? AND user_id = ?",
-                taskId, user.userId());
-        if (rows.isEmpty()) throw new BizException(HttpStatus.NOT_FOUND, "A000404", "任务不存在");
-        if ("RUNNING".equals(rows.get(0).get("status"))) {
-            Timestamp nowTs = Timestamp.from(Instant.now());
-            jdbc.update("""
-                    UPDATE t_keel_run SET status = 'CANCELLED', error_code = 'CANCELLED', error_message = '用户取消',
-                           finished_at = ?, update_time = ?
-                    WHERE id = ? AND user_id = ? AND status = 'RUNNING'
-                    """, nowTs, nowTs, taskId, user.userId());
-        }
-    }
-
-    public SseEmitter resume(AuthUser user, String taskId) {
-        if (taskId == null || taskId.isBlank()) throw new BizException("缺少 taskId");
-        ActiveTask active = activeTasks.get(taskId);
-        if (active != null) {
-            if (!user.userId().equals(active.userId)) throw new BizException(HttpStatus.FORBIDDEN, "A000403", "无权访问该任务");
-            SseEmitter next = new SseEmitter(Math.max(5000L, active.deadlineAt - System.currentTimeMillis() + 5000L));
-            SseEmitter prev;
-            String stageSnapshot;
-            String answerSnapshot;
-            List<Map<String, Object>> sourcesSnapshot;
-            String doneStatus;
-            String errMsg;
-            synchronized (active.lock) {
-                prev = active.emitter;
-                active.emitter = next;
-                stageSnapshot = active.stage;
-                answerSnapshot = active.answer;
-                sourcesSnapshot = active.sources;
-                doneStatus = active.terminalStatus;
-                errMsg = active.errorMessage;
-            }
-            if (prev != null && prev != next) {
-                try {
-                    prev.send(SseEmitter.event().name("replaced").data(Map.of()));
-                    prev.complete();
-                } catch (Exception ignored) {
-                }
-            }
-            next.onCompletion(() -> detachEmitter(active, next));
-            next.onTimeout(() -> detachEmitter(active, next));
-            next.onError(err -> detachEmitter(active, next));
-
-            sendEvent(next, "meta", Map.of("conversationId", active.conversationId, "taskId", active.taskId,
-                    "messageId", active.assistantMessageId));
-            if (doneStatus == null) {
-                sendEvent(next, "progress", Map.of("stage", stageSnapshot));
-                if (!sourcesSnapshot.isEmpty()) sendEvent(next, "sources", Map.of("sources", sourcesSnapshot));
-                if (!answerSnapshot.isEmpty()) {
-                    sendEvent(next, "snapshot", Map.of("taskId", active.taskId, "content", answerSnapshot, "sequence", 1));
-                }
-            } else {
-                replayTerminal(next, active.conversationId, active.taskId, active.assistantMessageId,
-                        doneStatus, answerSnapshot, sourcesSnapshot, errMsg);
-            }
-            return next;
-        }
-
-        List<Map<String, Object>> rows = jdbc.queryForList("""
-                SELECT t.conversation_id, t.assistant_message_id, t.status, t.error_message,
-                       m.content, m.sources
-                FROM t_keel_run t
-                JOIN t_keel_message m ON m.id = t.assistant_message_id
-                WHERE t.id = ? AND t.user_id = ?
-                """, taskId, user.userId());
-        if (rows.isEmpty()) throw new BizException(HttpStatus.NOT_FOUND, "A000404", "任务不存在");
-        Map<String, Object> row = rows.get(0);
-        String convId = String.valueOf(row.get("conversation_id"));
-        String msgId = String.valueOf(row.get("assistant_message_id"));
-        String status = String.valueOf(row.get("status"));
-        String err = row.get("error_message") == null ? "生成失败" : String.valueOf(row.get("error_message"));
-        String content = row.get("content") == null ? "" : String.valueOf(row.get("content"));
-        Object rawSources = row.get("sources");
-
-        if ("RUNNING".equals(status)) {
-            Timestamp nowTs = Timestamp.from(Instant.now());
-            jdbc.update("""
-                    UPDATE t_keel_run SET status = 'FAILED', error_code = 'INTERRUPTED', error_message = '任务已中断',
-                           finished_at = ?, update_time = ?
-                    WHERE id = ? AND user_id = ? AND status = 'RUNNING'
-                    """, nowTs, nowTs, taskId, user.userId());
-            status = "FAILED";
-            err = "任务已中断";
-        }
-
-        SseEmitter replay = new SseEmitter(5000L);
-        sendEvent(replay, "meta", Map.of("conversationId", convId, "taskId", taskId, "messageId", msgId));
-        if (rawSources != null && !"[]".equals(rawSources.toString().trim())) {
+        stream.onDisconnect(() -> run.stream = null);
+        synchronized (run) {
+            active.put(run.id,run);
             try {
-                Object parsed = mapper.readValue(rawSources.toString(), List.class);
-                sendEvent(replay, "sources", Map.of("sources", parsed));
-            } catch (Exception ignored) {
+                executor.execute(run);
+            } catch (RejectedExecutionException ex) {
+                run.stream = null;
+                fail(run,"FAILED","RESOURCE_EXHAUSTED","执行队列已满");
+                throw new BizException(HttpStatus.TOO_MANY_REQUESTS,"B000429","执行队列已满");
             }
         }
-        if (!content.isEmpty()) {
-            sendEvent(replay, "snapshot", Map.of("taskId", taskId, "content", content, "sequence", 1));
-        }
-        replayTerminal(replay, convId, taskId, msgId, status, "", List.of(), err);
-        return replay;
     }
 
-    private void runTask(ActiveTask task, String taskRequestId) {
-        Context previous = task.rpc.attach();
-        try {
-            emit(task, "meta", Map.of("conversationId", task.conversationId, "taskId", task.taskId,
-                    "messageId", task.assistantMessageId));
+    private static BizException conflict() {
+        return new BizException(HttpStatus.CONFLICT,"A000409","请求标识已使用或本轮尚未结束");
+    }
 
-            HostedExecutionResult res = engine.execute(
-                    task.user,
-                    task.agent,
-                    task.conversationId,
-                    taskRequestId,
-                    task.question,
-                    task.attributes,
-                    task.deadlineAt,
-                    () -> task.rpc.isCancelled() || "CANCELLED".equals(task.terminalStatus),
-                    stage -> {
-                        setStage(task, stage);
-                        emit(task, "progress", Map.of("stage", stage));
-                    }
-            );
-            if (task.rpc.isCancelled() || "CANCELLED".equals(task.terminalStatus)) return;
+    private Map<String,Object> begin(Run run) {
+        var q = run.input;
+        String sid = q.sessionId();
+        if (db.queryForList("""
+                SELECT 1 FROM t_keel_session WHERE conversation_id=? AND user_id=? AND agent_id=? FOR UPDATE
+                """,sid,q.userId(),q.agentId()).isEmpty()) throw new BizException(HttpStatus.NOT_FOUND,"A000404","对话不存在");
+        String scope = ServerlessRegistryService.computeScope(q.userId(),q.agentId());
+        String fingerprint = ServiceAccess.hash(scope + "\n" + sid + "\n" + q.question());
+        var rows = db.queryForList("""
+                SELECT r.id, r.assistant_message_id, r.request_fingerprint, r.status, r.error_message, m.content
+                FROM t_keel_run r JOIN t_keel_message m ON m.id=r.assistant_message_id
+                WHERE r.user_id=? AND r.agent_id=? AND r.request_id=?
+                """,q.userId(),q.agentId(),q.requestId());
+        if (!rows.isEmpty()) {
+            var row = rows.get(0);
+            if (!fingerprint.equals(row.get("request_fingerprint")) || "RUNNING".equals(row.get("status"))) throw conflict();
+            return row;
+        }
+        if (!db.queryForList("SELECT 1 FROM t_keel_run WHERE conversation_id=? AND status='RUNNING'",sid).isEmpty())
+            throw conflict();
+        db.update("""
+                UPDATE t_keel_session SET title=CASE WHEN title='' THEN left(?,60) ELSE title END,
+                last_time=now(),update_time=now() WHERE conversation_id=?
+                """,q.question(),sid);
+        String userMessage = UUID.randomUUID().toString();
+        db.update("""
+                INSERT INTO t_keel_message(id,conversation_id,role,content,create_time,update_time)
+                VALUES(?,?,'user',?,now(),now()),(?,?,'assistant','',now(),now())
+                """,userMessage,sid,q.question(),run.messageId,sid);
+        db.update("""
+                INSERT INTO t_keel_run(id,user_id,conversation_id,request_id,request_fingerprint,agent_id,scope,
+                    user_message_id,assistant_message_id,status,deadline_at,create_time,update_time,release_id)
+                VALUES(?,?,?,?,?,?,?,?,?,'RUNNING',clock_timestamp()+? * interval '1 millisecond',now(),now(),?)
+                """,run.id,q.userId(),sid,q.requestId(),fingerprint,q.agentId(),scope,userMessage,run.messageId,
+                run.deadline-System.currentTimeMillis(),run.agent.releaseId());
+        return null;
+    }
 
-            String sourcesJson = mapper.writeValueAsString(res.sources());
-            Timestamp nowTs = Timestamp.from(Instant.now());
-            SseEmitter target;
-            synchronized (task.lock) {
-                if (task.terminalStatus != null || task.rpc.isCancelled()) return;
-                if (System.currentTimeMillis() >= task.deadlineAt) throw new TimeoutException();
-                tx.executeWithoutResult(status -> {
-                    int updated = jdbc.update("""
-                            UPDATE t_keel_run SET status='SUCCESS', finished_at=?, update_time=?
-                            WHERE id=? AND status='RUNNING'
-                            """, nowTs, nowTs, task.taskId);
-                    if (updated != 1) throw new CancellationException();
-                    res.persist().run();
-                    jdbc.update("UPDATE t_keel_message SET content=?, sources=?, update_time=? WHERE id=?",
-                            res.answer(), sourcesJson, nowTs, task.assistantMessageId);
-                    jdbc.update("UPDATE t_keel_session SET last_time=?, update_time=? WHERE conversation_id=?",
-                            nowTs, nowTs, task.conversationId);
-                });
-                task.stage = "answer";
-                task.sources = res.sources();
-                task.answer = res.answer();
-                task.terminalStatus = "SUCCESS";
-                target = task.emitter;
-            }
-            if (target != null) {
-                sendEvent(target, "progress", Map.of("stage", "answer"));
-                if (!res.sources().isEmpty()) sendEvent(target, "sources", Map.of("sources", res.sources()));
-                sendEvent(target, "message", Map.of("type", "response", "delta", res.answer(), "sequence", 1));
-                sendEvent(target, "finish", Map.of("conversationId", task.conversationId, "taskId", task.taskId,
-                        "messageId", task.assistantMessageId, "status", "SUCCESS"));
-                target.complete();
-            }
-        } catch (BizException biz) {
-            if ("CANCELLED".equals(task.terminalStatus) || task.rpc.isCancelled()) {
-                finishCancelled(task);
-            } else {
-                markFailed(task, biz.code(), biz.getMessage());
-            }
-        } catch (InterruptedException ex) {
-            finishCancelled(task);
-        } catch (TimeoutException ex) {
-            if ("CANCELLED".equals(task.terminalStatus) || task.rpc.isCancelled()) {
-                finishCancelled(task);
-            } else {
-                markFailed(task, "B000504", "智能推理超时，请稍后重试");
-            }
-        } catch (Exception ex) {
-            if ("CANCELLED".equals(task.terminalStatus) || task.rpc.isCancelled()) {
-                finishCancelled(task);
-            } else {
-                markFailed(task, "B000500", "智能推理失败: " + (ex.getMessage() == null ? "请检查 Worker 与模型配置" : ex.getMessage()));
-            }
-        } finally {
-            task.rpc.detach(previous);
-            task.rpc.close();
-            activeTasks.remove(task.taskId, task);
+    private void complete(Run run, HostedExecutionResult res) throws TimeoutException {
+        synchronized (run) {
+            if (run.done) return;
+            if (System.currentTimeMillis() >= run.deadline) throw new TimeoutException();
+            boolean committed = Boolean.TRUE.equals(tx.execute(st -> {
+                if (db.update("""
+                        UPDATE t_keel_run SET status='SUCCESS',finished_at=now(),update_time=now()
+                        WHERE id=? AND status='RUNNING' AND deadline_at>clock_timestamp()
+                        """,run.id) == 0) return false;
+                registry.requireEnabled(run.agent);
+                res.persist().run();
+                db.update("UPDATE t_keel_message SET content=?,update_time=now() WHERE id=?",res.answer(),run.messageId);
+                db.update("UPDATE t_keel_session SET last_time=now(),update_time=now() WHERE conversation_id=?",run.input.sessionId());
+                return true;
+            }));
+            if (!committed) throw new TimeoutException();
+            run.trace.event("MEMORY_WRITTEN");
+            finish(run,"SUCCESS",res.answer(),null,true);
         }
     }
 
-    private void cancelActiveTask(ActiveTask task) {
-        synchronized (task.lock) {
-            if (task.terminalStatus != null) return;
-            task.terminalStatus = "CANCELLED";
-        }
-        task.rpc.cancel(null);
-        finishCancelled(task);
-    }
-
-    private void finishCancelled(ActiveTask task) {
-        Timestamp nowTs = Timestamp.from(Instant.now());
-        jdbc.update("""
-                UPDATE t_keel_run SET status = 'CANCELLED', error_code = 'CANCELLED', error_message = '用户取消',
-                       finished_at = ?, update_time = ?
-                WHERE id = ? AND status = 'RUNNING'
-                """, nowTs, nowTs, task.taskId);
-        SseEmitter target;
-        synchronized (task.lock) {
-            task.terminalStatus = "CANCELLED";
-            target = task.emitter;
-        }
-        if (target != null) {
-            sendEvent(target, "cancel", Map.of("conversationId", task.conversationId, "taskId", task.taskId,
-                    "messageId", task.assistantMessageId, "status", "CANCELLED"));
-            target.complete();
+    private void fail(Run run, String status, String code, String message) {
+        synchronized (run) {
+            if (run.done) return;
+            if (db.update("""
+                    UPDATE t_keel_run SET status=?,error_code=?,error_message=?,finished_at=now(),update_time=now()
+                    WHERE id=? AND status='RUNNING'
+                    """,status,code,message,run.id) == 1) finish(run,status,null,message,true);
+            else observeTerminal(run);
         }
     }
 
-    private void markFailed(ActiveTask task, String code, String message) {
-        Timestamp nowTs = Timestamp.from(Instant.now());
-        String shortMsg = message != null && message.length() > 240 ? message.substring(0, 240) : message;
-        jdbc.update("""
-                UPDATE t_keel_run SET status = 'FAILED', error_code = ?, error_message = ?,
-                       finished_at = ?, update_time = ?
-                WHERE id = ? AND status = 'RUNNING'
-                """, code, shortMsg, nowTs, nowTs, task.taskId);
-        SseEmitter target;
-        synchronized (task.lock) {
-            task.terminalStatus = "FAILED";
-            task.errorMessage = message;
-            target = task.emitter;
+    private void observeTerminal(Run run) {
+        var row = db.queryForMap("SELECT status,error_message FROM t_keel_run WHERE id=?",run.id);
+        finish(run,(String)row.get("status"),null,(String)row.get("error_message"),false);
+    }
+
+    private void finish(Run run, String status, String answer, String error, boolean ownsTransition) {
+        run.done = true;
+        active.remove(run.id,run);
+        if (run.runner == null) executor.remove(run);
+        else if (run.runner != Thread.currentThread()) run.runner.interrupt();
+        if (run.trace != null) run.trace.finish(status,ownsTransition);
+        else if (ownsTransition) telemetry.terminal(run.id,status);
+        var target = run.stream;
+        if (target != null) respond(target,run.id,run.input.sessionId(),run.messageId,status,answer,error);
+    }
+
+    private static void respond(Events stream, String id, String session, String message, String status,
+                                String answer, String error) {
+        if ("SUCCESS".equals(status) || "CANCELLED".equals(status)) {
+            if (answer != null && !answer.isEmpty())
+                stream.send("message",Map.of("type","response","delta",answer,"sequence",1));
+            stream.send("SUCCESS".equals(status) ? "finish" : "cancel",
+                    Map.of("conversationId",session,"taskId",id,"messageId",message,"status",status));
+        } else stream.send("error",Map.of("status",status,"error",Objects.toString(error,"执行失败")));
+        stream.complete();
+    }
+
+    @Scheduled(fixedDelay=500)
+    void expire() {
+        var ids = List.copyOf(active.keySet());
+        if (!ids.isEmpty()) {
+            var ended = new NamedParameterJdbcTemplate(db).queryForList(
+                    "SELECT id FROM t_keel_run WHERE id IN (:ids) AND status<>'RUNNING'",Map.of("ids",ids),String.class);
+            ended.forEach(this::signal);
         }
-        if (target != null) {
-            sendEvent(target, "error", Map.of("error", message == null ? "生成失败" : message));
-            target.complete();
+        for (var run : active.values())
+            if (System.currentTimeMillis() >= run.deadline) fail(run,"TIMEOUT","TIMEOUT","运行超时");
+        // No startup-wide reset. Only reclaim runs whose absolute deadline has passed.
+        var expired = db.queryForList("""
+                UPDATE t_keel_run SET status='TIMEOUT',error_code='TIMEOUT',error_message='运行超时',
+                    finished_at=now(),update_time=now()
+                WHERE status='RUNNING' AND deadline_at<=now() RETURNING id
+                """,String.class);
+        expired.forEach(id -> telemetry.terminal(id,"TIMEOUT"));
+    }
+
+    private void signal(String id) {
+        var run = active.get(id);
+        if (run != null) synchronized (run) {
+            if (!run.done) observeTerminal(run);
         }
     }
 
-    private void setStage(ActiveTask task, String stage) {
-        synchronized (task.lock) {
-            task.stage = stage;
+    void stop(Caller caller, String id) {
+        requireRun(caller,id);
+        if (db.update("""
+                UPDATE t_keel_run SET status='CANCELLED',error_code='CANCELLED',error_message='已取消',
+                    finished_at=now(),update_time=now() WHERE id=? AND status='RUNNING'
+                """,id) == 1) {
+            telemetry.terminal(id,"CANCELLED");
+            signal(id);
         }
     }
 
-    private void emit(ActiveTask task, String event, Object payload) {
-        SseEmitter target;
-        synchronized (task.lock) {
-            target = task.emitter;
-        }
-        if (target != null) sendEvent(target, event, payload);
+    private void requireRun(Caller caller, String id) {
+        var deps = db.queryForList("""
+                SELECT a.department_id FROM t_keel_run r JOIN t_keel_agent a ON r.agent_id=a.agent_id WHERE r.id=?
+                """, String.class,id);
+        if (deps.isEmpty() || !caller.admin() && !caller.department().equals(deps.get(0)))
+            throw new BizException(HttpStatus.NOT_FOUND,"A000404","任务不存在");
     }
 
-    private void detachEmitter(ActiveTask task, SseEmitter who) {
-        synchronized (task.lock) {
-            if (task.emitter == who) task.emitter = null;
-        }
+    List<Map<String,Object>> events(Caller caller, String id) {
+        requireRun(caller,id);
+        return db.queryForList("""
+                SELECT r.trace_id,r.release_id,e.* FROM t_keel_run r JOIN t_keel_event e ON r.id=e.run_id
+                WHERE r.id=? ORDER BY e.sequence
+                """,id);
     }
-
-    private void replayTerminal(SseEmitter target, String convId, String taskId, String msgId,
-                                String status, String answer, List<Map<String, Object>> sources, String errMsg) {
-        if ("SUCCESS".equals(status)) {
-            if (!sources.isEmpty()) sendEvent(target, "sources", Map.of("sources", sources));
-            if (!answer.isEmpty()) sendEvent(target, "snapshot", Map.of("taskId", taskId, "content", answer, "sequence", 1));
-            sendEvent(target, "finish", Map.of("conversationId", convId, "taskId", taskId,
-                    "messageId", msgId, "status", "SUCCESS"));
-        } else if ("CANCELLED".equals(status)) {
-            sendEvent(target, "cancel", Map.of("conversationId", convId, "taskId", taskId,
-                    "messageId", msgId, "status", "CANCELLED"));
-        } else {
-            sendEvent(target, "error", Map.of("error", errMsg == null ? "生成失败" : errMsg));
-        }
-        target.complete();
-    }
-
-    private static void sendEvent(SseEmitter emitter, String name, Object data) {
-        try {
-            emitter.send(SseEmitter.event().name(name).data(data));
-        } catch (IOException | IllegalStateException ignored) {
-        }
-    }
-
 }

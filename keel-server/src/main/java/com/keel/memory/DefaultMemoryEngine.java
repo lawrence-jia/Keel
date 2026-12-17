@@ -1,7 +1,7 @@
 package com.keel.memory;
 
-import com.keel.protocol.ToolDescriptor;
-import com.keel.sdk.MemoryContextEngine;
+import com.keel.api.ToolDescriptor;
+import com.keel.api.MemoryContextEngine;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -9,10 +9,9 @@ import java.util.Collections;
 public record DefaultMemoryEngine(MemoryStore store) implements MemoryContextEngine {
     public static final String PROPOSE_TOOL_NAME = "propose_memory";
 
-    public static final ToolDescriptor PROPOSE_TOOL_DESCRIPTOR = ToolDescriptor.newBuilder()
-            .setName(PROPOSE_TOOL_NAME)
-            .setDescription("仅当用户明确要求记住某项个人偏好或长期约束时调用，用于生成待确认记忆提案；参数 key 与 value 必须逐字摘自用户当前问题原文。")
-            .setParametersJsonSchema("""
+    public static final ToolDescriptor PROPOSE_TOOL_DESCRIPTOR = new ToolDescriptor(
+            PROPOSE_TOOL_NAME, "仅当用户明确要求记住某项个人偏好或长期约束时调用，用于生成待确认记忆提案；参数 key 与 value 必须逐字摘自用户当前问题原文。",
+            """
                     {
                       "type": "object",
                       "properties": {
@@ -21,8 +20,7 @@ public record DefaultMemoryEngine(MemoryStore store) implements MemoryContextEng
                       },
                       "required": ["key", "value"]
                     }
-                    """)
-            .build();
+                    """);
 
     @Override
     public ContextSlice load(String scope, String conversationId, int maxBytes, int historyLimit) {
@@ -41,6 +39,15 @@ public record DefaultMemoryEngine(MemoryStore store) implements MemoryContextEng
         Collections.reverse(selected);
         return new ContextSlice(scope, state.revision(), state.applied(), state.facts(),
                 selected, state.history().size() - selected.size());
+    }
+
+    @Override
+    public java.util.List<ConversationTurn> history(String scope, String conversationId, int limit) {
+        var turns = new ArrayList<ConversationTurn>();
+        for (var pair : store.history(scope, conversationId, limit))
+            turns.add(new ConversationTurn(pair.question(), pair.answer()));
+        Collections.reverse(turns);
+        return turns;
     }
 
     private static int bytes(String text) {

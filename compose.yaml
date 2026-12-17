@@ -1,0 +1,45 @@
+name: keel
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: keel
+      POSTGRES_USER: keel
+      POSTGRES_PASSWORD: keel_local
+    ports:
+      - "127.0.0.1:15432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "keel", "-d", "keel"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  collector:
+    profiles: [observe]
+    image: otel/opentelemetry-collector-contrib:0.123.0
+    ports: ["127.0.0.1:14318:4318"]
+    volumes: ["./deploy/collector.yaml:/etc/otelcol-contrib/config.yaml:ro"]
+
+  tempo:
+    profiles: [observe]
+    image: grafana/tempo:2.7.2
+    command: ["-config.file=/etc/tempo.yaml"]
+    volumes: ["./deploy/tempo.yaml:/etc/tempo.yaml:ro"]
+    ports: ["127.0.0.1:13200:3200"]
+
+  prometheus:
+    profiles: [observe]
+    image: prom/prometheus:v3.3.0
+    ports: ["127.0.0.1:19090:9090"]
+    volumes: ["./deploy/prometheus.yaml:/etc/prometheus/prometheus.yml:ro"]
+
+  grafana:
+    profiles: [observe]
+    image: grafana/grafana:11.6.0
+    ports: ["127.0.0.1:13000:3000"]
+    volumes: ["./deploy/datasources.yaml:/etc/grafana/provisioning/datasources/keel.yaml:ro"]
+
+volumes:
+  postgres-data:
