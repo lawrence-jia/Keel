@@ -1,5 +1,8 @@
 package com.keel.api;
 
+import com.keel.hook.ExecutionContext;
+import com.keel.hook.HookReply;
+import com.keel.hook.HookRequest;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -21,12 +24,20 @@ public interface MemoryContextEngine {
     record ContextSlice(Basis basis, Map<String, String> confirmedFacts,
                         List<ConversationTurn> history, int dropped) {}
 
-    // Alternate engines receive the turn directly and never need to query Keel's message tables.
-    record TurnRecord(String runId, String scope, String conversationId, String requestId,
-                      String question, String answer, Basis basis, int inputBytes, int dropped,
-                      int toolCalls, MemoryProposal proposal) {}
+    record Request(ExecutionContext ids, String scope, String query, boolean proposals) {}
+    record Answer(String text, int step, int inputBytes, int dropped, int toolCalls) {}
 
-    ContextSlice load(String scope, String sessionId, int maxBytes, int historyLimit, boolean includeFacts);
+    @FunctionalInterface
+    interface Callback {
+        HookReply invoke(HookRequest request, int step) throws Exception;
+    }
 
-    void commit(TurnRecord record);
+    /** Only the returned local write participates in the success transaction. */
+    interface RunMemory {
+        ContextSlice recall() throws Exception;
+        void propose(MemoryProposal proposal);
+        Runnable prepare(Answer answer) throws Exception;
+    }
+
+    RunMemory open(Request request, Set<String> stages, Callback callback);
 }

@@ -1,11 +1,15 @@
 package com.keel.memory;
 
 import com.keel.api.ToolDescriptor;
-import com.keel.api.MemoryContextEngine;
+import com.keel.api.MemoryContextEngine.*;
+import org.springframework.stereotype.Component;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 
-public record DefaultMemoryEngine(MemoryStore store) implements MemoryContextEngine {
+@Component
+public class DefaultMemoryPolicy {
+    static final int WINDOW = 6;
+    static final int HISTORY_BYTES = 10_000;
     public static final String PROPOSE_TOOL_NAME = "propose_memory";
 
     public static final ToolDescriptor PROPOSE_TOOL_DESCRIPTOR = new ToolDescriptor(
@@ -21,24 +25,13 @@ public record DefaultMemoryEngine(MemoryStore store) implements MemoryContextEng
                     }
                     """);
 
-    // Positive tokens are fact versions. A provisional turn also depends on the exact proposal revision.
-    private static final long PENDING_PROPOSAL = 0;
-
-    @Override
-    public ContextSlice load(String scope, String sessionId, int maxBytes, int historyLimit, boolean includeFacts) {
-        var context = store.loadContext(scope, sessionId, historyLimit);
+    public ContextSlice select(MemoryStore.Context context, int maxBytes, boolean includeFacts) {
         var snapshot = context.snapshot();
-        var live = new HashSet<Long>();
-        snapshot.facts().values().forEach(f -> live.add(f.version()));
-        var dependencies = new HashSet<Long>();
+        var dependencies = includeFacts ? snapshot.versions() : new HashSet<Long>();
         Map<String,String> facts = includeFacts ? snapshot.values().facts() : Map.of();
-        if (includeFacts) dependencies.addAll(live);
-
         var selected = new ArrayList<ConversationTurn>();
         int remaining = maxBytes;
-        for (var item : context.history()) {
-            if (item.dependencies().stream().anyMatch(version -> version == PENDING_PROPOSAL
-                    ? item.revision() != snapshot.revision() : !live.contains(version))) continue;
+        for (var item : context.validHistory()) {
             var pair = item.pair();
             int cost = bytes(pair.question()) + bytes(pair.answer()) + 32;
             if (cost > remaining) continue;
@@ -49,17 +42,10 @@ public record DefaultMemoryEngine(MemoryStore store) implements MemoryContextEng
         }
         Collections.reverse(selected);
         return new ContextSlice(new Basis(snapshot.revision(), dependencies), facts,
-                List.copyOf(selected), context.history().size() - selected.size());
+                List.copyOf(selected), context.window().turns().size() - selected.size());
     }
 
     private static int bytes(String text) {
         return text.getBytes(StandardCharsets.UTF_8).length;
-    }
-
-    @Override
-    public void commit(TurnRecord turn) {
-        var dependencies = new HashSet<>(turn.basis().dependencies());
-        if (turn.proposal() != null) dependencies.add(PENDING_PROPOSAL);
-        store.recordTurn(turn, dependencies);
     }
 }

@@ -195,7 +195,11 @@ class KeelApplicationTest {
         return "http://127.0.0.1:" + port;
     }
 
-    @Autowired MemoryContextEngine engine;
+    @Autowired com.keel.memory.DefaultMemoryPolicy policy;
+
+    private MemoryContextEngine.ContextSlice history(String scope, String session, int budget, int limit, boolean facts) {
+        return policy.select(memory.loadContext(scope,session,limit,null),budget,facts);
+    }
 
     @Test void deletingOrReplacingAFactInvalidatesOnlyDependentTurns() throws Exception {
         String id = create();
@@ -208,14 +212,14 @@ class KeelApplicationTest {
         memory.change(scope,new MemoryStore.Change(0L,"budget","30"));
         query(id,a,"based on 30");
         memory.change(scope,new MemoryStore.Change(1L,"locale","CN"));
-        assertEquals(2,engine.load(scope,a,1000,6,true).history().size());
+        assertEquals(2,history(scope,a,1000,6,true).history().size());
         memory.change(scope,new MemoryStore.Change(2L,"budget","50"));
-        var slice = engine.load(scope,a,1000,6,true);
+        var slice = history(scope,a,1000,6,true);
         assertEquals(Map.of("budget","50","locale","CN"),slice.confirmedFacts());
         assertEquals(List.of("prior A"),slice.history().stream().map(MemoryContextEngine.ConversationTurn::question).toList());
         assertEquals(1,slice.dropped());
-        assertTrue(engine.load("other",a,1000,6,true).history().isEmpty());
-        assertEquals(2,engine.load(scope,a,20,6,true).dropped());
+        assertTrue(history("other",a,1000,6,true).history().isEmpty());
+        assertEquals(2,history(scope,a,20,6,true).dropped());
         query(id,a,"based on 50");
         memory.change(scope,new MemoryStore.Change(3L,"budget",null));
         assertThrows(MemoryStore.Conflict.class, () -> memory.change(scope,new MemoryStore.Change(3L,"budget","stale")));
@@ -228,7 +232,7 @@ class KeelApplicationTest {
         assertTrue(observedLlmInputs.get(4).toString().contains("prior B"));
         assertFalse(observedLlmInputs.get(4).toString().contains("prior A"));
         memory.change(scope,new MemoryStore.Change(4L,"budget","30"));
-        assertEquals(1,engine.load(scope,a,1000,6,true).history().size());
+        assertEquals(1,history(scope,a,1000,6,true).history().size());
     }
 
     private HttpResponse<String> post(String path, Object body, String token) throws Exception {
@@ -363,6 +367,56 @@ class KeelApplicationTest {
 
     @Autowired ThreadPoolExecutor executor;
     @Autowired AgentStreamService streams;
+
+    @Test void cachedHistoryRequiresTheSameVisibleWindowAndFactHead() throws Exception {
+        String id = create();
+        publish(Map.of("agentId",id,"config",Map.of("model","default")));
+        String sid = session(id), scope = ServerlessRegistryService.computeScope("u-admin",id);
+        try (var client = KeelClient.local(rpc.getPort(),ADMIN)) {
+            for (int i=0;i<7;i++) client.ask("u-admin",id,sid,"turn-" + i);
+            var cached = memory.loadContext(scope,sid,6,null).window();
+            var hit = memory.loadContext(scope,sid,6,cached);
+            assertSame(cached,hit.window());
+            assertEquals(List.of("turn-1","turn-2","turn-3","turn-4","turn-5","turn-6"),
+                    policy.select(hit,10000,true).history().stream().map(MemoryContextEngine.ConversationTurn::question).toList());
+            memory.change(scope,new MemoryStore.Change(0L,"unit","kg"));
+            var edited = memory.loadContext(scope,sid,6,cached);
+            assertNotSame(cached,edited.window());
+            client.ask("u-admin",id,sid,"turn-7");
+            var latest = memory.loadContext(scope,sid,6,edited.window());
+            assertNotSame(edited.window(),latest.window());
+            client.clearHistory("u-admin",id,sid);
+            var cleared = memory.loadContext(scope,sid,6,latest.window());
+            assertTrue(policy.select(cleared,10000,true).history().isEmpty());
+        }
+    }
+
+    @Test void clearHistoryPreservesTranscriptFactsReplayAndOtherSessions() throws Exception {
+        String id = create(), other = create();
+        for (var agent : List.of(id,other)) publish(Map.of("agentId",agent,"config",Map.of("model","default")));
+        var scope = ServerlessRegistryService.computeScope("u-admin",id);
+        memory.change(scope,new MemoryStore.Change(0L,"language","French"));
+        String a = session(id), b = session(id);
+        try (var client = KeelClient.local(rpc.getPort(),"service-one")) {
+            client.clearHistory("u-admin",id,a);
+            var original = client.execute("u-admin",id,a,"before-reset","same-id");
+            client.ask("u-admin",id,b,"independent");
+            assertThrows(StatusRuntimeException.class, () -> client.clearHistory("someone-else",id,a));
+            assertThrows(StatusRuntimeException.class, () -> client.clearHistory("u-admin",other,a));
+            assertEquals(1,history(scope,a,1000,6,true).history().size());
+            client.clearHistory("u-admin",id,a);
+            client.clearHistory("u-admin",id,a);
+            assertEquals(original.getRunId(),client.execute("u-admin",id,a,"before-reset","same-id").getRunId());
+            assertEquals(2,registry.getSessionTrace(a).messages().size());
+            assertEquals(1,history(scope,b,1000,6,true).history().size());
+            client.ask("u-admin",id,a,"after-reset");
+            var messages = observedLlmInputs.get(2).toString();
+            assertTrue(messages.contains("French"));
+            assertFalse(messages.contains("before-reset"));
+            assertEquals(List.of(new MemoryContextEngine.ConversationTurn("after-reset","默认回答")),
+                    history(scope,a,1000,6,true).history());
+        }
+    }
 
     @Test void sessionsAreIssuedBoundAndReusableAcrossTurns() throws Exception {
         assertTrue(executor.getPoolSize() >= executor.getCorePoolSize());
@@ -570,6 +624,10 @@ class KeelApplicationTest {
         var first = CompletableFuture.supplyAsync(() -> query(id,session,"first"));
         try {
             assertTrue(entered.await(2,TimeUnit.SECONDS));
+            try (var client = KeelClient.local(rpc.getPort(),ADMIN)) {
+                var conflict = assertThrows(StatusRuntimeException.class, () -> client.clearHistory("u-admin",id,session));
+                assertEquals(io.grpc.Status.Code.ALREADY_EXISTS,conflict.getStatus().getCode());
+            }
             assertEquals(409,post("agent/ask",Map.of("userId","u-admin","agentId",id,"sessionId",session,"requestId","new",
                     "question","q"),ADMIN).statusCode());
             publish(Map.of("agentId",id,"config",Map.of("model","default")));
@@ -1117,6 +1175,61 @@ class KeelApplicationTest {
         }
     }
 
+    @Test void memoryHooksAreOrderedOncePerRunAndReplayIsReadOnly() throws Exception {
+        String id = create();
+        var release = remote(id,"beforeRecall","afterRecall","beforeLLM","onRunFinish","beforeMemoryWrite");
+        release.put("config",Map.of("enableMemoryProposals",true));
+        publish(release);
+        String sid = session(id), scope = ServerlessRegistryService.computeScope("u-admin",id);
+        memory.change(scope,new MemoryStore.Change(0L,"language","French"));
+        behavior = req -> switch (req.getInputCase()) {
+            case AFTER_RECALL -> HookReply.newBuilder().setAction(MODIFY)
+                    .setFacts(Facts.newBuilder().putValues("region","Europe")).build();
+            case BEFORE_LLM -> answer("draft");
+            case ON_RUN_FINISH -> HookReply.newBuilder().setAction(MODIFY).setAnswer("final").build();
+            case BEFORE_MEMORY_WRITE -> HookReply.newBuilder().setAction(MODIFY)
+                    .setProposal(Proposal.newBuilder().setKey("currency").setValue("EUR")).build();
+            default -> pass();
+        };
+        try (var client = KeelClient.local(rpc.getPort(),"service-one")) {
+            for (int i=0;i<2;i++) assertEquals("final",
+                    client.execute("u-admin",id,sid,"currency EUR","same").getAnswer());
+        }
+        assertEquals(List.of("beforeRecall","afterRecall","beforeLLM","onRunFinish","beforeMemoryWrite"),
+                callbacks.stream().map(HookContract::name).toList());
+        assertEquals(Map.of("language","French"),callbacks.get(1).getAfterRecall().getValuesMap());
+        assertTrue(callbacks.get(2).getBeforeLlm().toString().contains("Europe"));
+        assertFalse(callbacks.get(2).getBeforeLlm().toString().contains("French"));
+        assertEquals("final",callbacks.get(4).getBeforeMemoryWrite().getAnswer());
+        assertEquals(1,memory.pending(scope,1).size());
+        assertEquals(Map.of("language","French"),memory.memory(scope).facts());
+    }
+
+    @Test void earlyAnswersKeepTheReadBasisAndDisabledProposalsFailClosed() throws Exception {
+        String id = create();
+        publish(remote(id,"beforeRecall","afterRecall","beforeMemoryWrite"));
+        String sid = session(id), scope = ServerlessRegistryService.computeScope("u-admin",id);
+        memory.change(scope,new MemoryStore.Change(0L,"language","French"));
+        behavior = req -> req.hasBeforeMemoryWrite() ? pass()
+                : HookReply.newBuilder().setAction(TERMINATE).setAnswer("early").build();
+        query(id,sid,"first");
+        behavior = req -> req.hasAfterRecall()
+                ? HookReply.newBuilder().setAction(TERMINATE).setAnswer("dependent").build() : pass();
+        query(id,sid,"second");
+        assertTrue(observedLlmInputs.isEmpty());
+        assertEquals(List.of("beforeRecall","beforeMemoryWrite","beforeRecall","afterRecall","beforeMemoryWrite"),
+                callbacks.stream().map(HookContract::name).toList());
+        memory.change(scope,new MemoryStore.Change(1L,"language",null));
+        assertEquals(List.of(new MemoryContextEngine.ConversationTurn("first","early")),
+                history(scope,sid,1000,6,true).history());
+        behavior = req -> req.hasBeforeMemoryWrite() ? HookReply.newBuilder().setAction(MODIFY)
+                .setProposal(Proposal.newBuilder().setKey("currency").setValue("USD")).build() : pass();
+        try (var client = KeelClient.local(rpc.getPort(),ADMIN)) {
+            assertEquals(RunStatus.FAILED,client.execute("u-admin",id,sid,"currency USD").getStatus());
+        }
+        assertEquals(2,count("t_keel_context_turn"));
+    }
+
     @Test void skippedRecallStillInheritsOnlyDependenciesFromSelectedHistory() throws Exception {
         String id = create();
         publish(remote(id,"beforeRecall","beforeLLM"));
@@ -1130,8 +1243,8 @@ class KeelApplicationTest {
         query(id,a,"follow up");
         query(id,b,"independent");
         memory.change(scope,new MemoryStore.Change(1L,"field",null));
-        assertTrue(engine.load(scope,a,10000,6,false).history().isEmpty());
-        assertEquals(1,engine.load(scope,b,10000,6,false).history().size());
+        assertTrue(history(scope,a,10000,6,false).history().isEmpty());
+        assertEquals(1,history(scope,b,10000,6,false).history().size());
         assertEquals(3,count("t_keel_context_turn"));
     }
 
@@ -1153,8 +1266,8 @@ class KeelApplicationTest {
         query(id,b,"other");
         assertTrue(observedLlmInputs.get(2).toString().contains("港元"));
         memory.change(scope,new MemoryStore.Change(1L,"币种",null));
-        assertTrue(engine.load(scope,a,10000,6,true).history().isEmpty());
-        assertTrue(engine.load(scope,b,10000,6,true).history().isEmpty());
+        assertTrue(history(scope,a,10000,6,true).history().isEmpty());
+        assertTrue(history(scope,b,10000,6,true).history().isEmpty());
         assertEquals(2,count("t_keel_context_turn"));
     }
 

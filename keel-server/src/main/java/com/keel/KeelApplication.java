@@ -1,13 +1,12 @@
 package com.keel;
 
-import com.keel.memory.DefaultMemoryEngine;
-import com.keel.memory.MemoryStore;
 import com.keel.api.MemoryContextEngine;
+import com.keel.memory.*;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.scheduling.annotation.EnableScheduling;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.context.annotation.Bean;
 
 import java.util.concurrent.LinkedBlockingQueue;
@@ -23,8 +22,8 @@ public class KeelApplication {
 
     @Bean
     @ConditionalOnMissingBean(MemoryContextEngine.class)
-    MemoryContextEngine memoryEngine(MemoryStore store) {
-        return new DefaultMemoryEngine(store);
+    MemoryContextEngine memoryEngine(MemoryData data, DefaultMemoryPolicy policy) {
+        return new MemoryCenter(data,policy);
     }
 
     @Bean(destroyMethod = "shutdown")

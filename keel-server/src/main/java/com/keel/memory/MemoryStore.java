@@ -10,6 +10,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.nio.charset.StandardCharsets;
@@ -30,6 +31,8 @@ public class MemoryStore {
                          String question, String answer, long revision, int inputBytes,
                          int dropped, int toolCalls, MemoryProposal proposal) {}
 
+    // Zero is reserved for a proposal which is valid only at the exact snapshot revision.
+    static final long PENDING = 0L;
     record Fact(String value, long version) {}
     record Snapshot(long revision, Map<String,Fact> facts) {
         Memory values() {
@@ -37,9 +40,22 @@ public class MemoryStore {
             facts.forEach((key, fact) -> values.put(key, fact.value()));
             return new Memory(revision, values);
         }
+
+        Set<Long> versions() {
+            var versions = new HashSet<Long>();
+            facts.values().forEach(f -> versions.add(f.version()));
+            return versions;
+        }
     }
-    record History(ConversationTurn pair, long revision, List<Long> dependencies) {}
-    record Context(Snapshot snapshot, List<History> history) {}
+    record History(String runId, ConversationTurn pair, long revision, List<Long> dependencies) {}
+    record Window(long revision, List<History> turns) {}
+    public record Context(Snapshot snapshot, Window window, int limit) {
+        List<History> validHistory() {
+            var live = snapshot.versions();
+            return window.turns().stream().filter(turn -> turn.dependencies().stream().allMatch(
+                    v -> v == PENDING ? turn.revision() == snapshot.revision() : live.contains(v))).toList();
+        }
+    }
 
     private final JdbcTemplate db;
     private final ObjectMapper json;
@@ -127,34 +143,59 @@ public class MemoryStore {
         return result;
     }
 
-    // Both reads share one MVCC snapshot. Release the connection before invoking any Hook or model.
+    // Check all references against this MVCC snapshot without fetching the message bodies.
+    private static final String RECENT = """
+            FROM t_keel_run r JOIN t_keel_session s ON s.conversation_id=r.conversation_id
+            JOIN t_keel_context_turn c ON c.run_id=r.id
+            WHERE r.conversation_id=? AND r.scope=? AND r.status='SUCCESS' AND c.generation>s.context_cutoff
+            ORDER BY r.finished_at DESC,r.id DESC LIMIT ?
+            """;
+
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
-    public Context loadContext(String scope, String session, int limit) {
+    public Context loadContext(String scope, String session, int limit, Window cached) {
         var snapshot = snapshot(scope);
-        if (limit == 0) return new Context(snapshot,List.of());
+        if (cached != null && cached.revision() == snapshot.revision() && !cached.turns().isEmpty()) {
+            var ids = db.queryForList("SELECT r.id " + RECENT, String.class,session,scope,limit);
+            if (ids.equals(cached.turns().stream().map(History::runId).toList()))
+                return new Context(snapshot,cached,limit);
+        }
+
         var history = db.query("""
-                SELECT q.content, a.content, c.revision, c.dependencies
-                FROM (
-                    SELECT id,user_message_id,assistant_message_id,finished_at FROM t_keel_run
-                    WHERE conversation_id=? AND scope=? AND status='SUCCESS'
-                    ORDER BY finished_at DESC,id DESC LIMIT ?
+                SELECT r.id,q.content,a.content,r.revision,r.dependencies FROM (
+                    SELECT r.id,r.user_message_id,r.assistant_message_id,r.finished_at,c.revision,c.dependencies
+                """ + RECENT + """
                 ) r
-                JOIN t_keel_context_turn c ON c.run_id=r.id
                 JOIN t_keel_message q ON q.id=r.user_message_id
                 JOIN t_keel_message a ON a.id=r.assistant_message_id
                 ORDER BY r.finished_at DESC,r.id DESC
-                """, (rs,i) -> new History(new ConversationTurn(rs.getString(1),rs.getString(2)),
-                        rs.getLong(3), Arrays.asList((Long[])rs.getArray(4).getArray())),
-                session, scope, Math.min(20,limit));
-        return new Context(snapshot,history);
+                """, (rs,i) -> new History(rs.getString(1),new ConversationTurn(rs.getString(2),rs.getString(3)),
+                        rs.getLong(4), Arrays.asList((Long[])rs.getArray(5).getArray())),
+                session,scope,limit);
+        return new Context(snapshot,new Window(snapshot.revision(),history),limit);
     }
 
-    void recordTurn(TurnRecord turn, Set<Long> dependencies) {
+    // Admission and clearing take the same session lock. Message and fact rows are untouched.
+    @Transactional(propagation = Propagation.MANDATORY)
+    public void clearHistory(String session) {
+        db.update("""
+                UPDATE t_keel_session SET context_cutoff=greatest(context_cutoff,(
+                    SELECT max(c.generation) FROM t_keel_run r JOIN t_keel_context_turn c ON c.run_id=r.id
+                    WHERE r.conversation_id=? AND r.status='SUCCESS'
+                )) WHERE conversation_id=?
+                """,session,session);
+    }
+
+    @Transactional(propagation = Propagation.MANDATORY)
+    History recordTurn(Request request, Basis basis, Answer answer, MemoryProposal proposal) {
+        var dependencies = new HashSet<>(basis.dependencies());
+        if (proposal != null) dependencies.add(PENDING);
+        String runId = request.ids().getRunId();
         db.update("""
                 INSERT INTO t_keel_context_turn(run_id,revision,dependencies,input_bytes,dropped,tool_calls,proposal)
                 VALUES(?,?,?,?,?,?,?::jsonb)
-                """, turn.runId(), turn.basis().revision(), dependencies.toArray(Long[]::new),
-                turn.inputBytes(),turn.dropped(),turn.toolCalls(),turn.proposal() == null ? null : encode(turn.proposal()));
+                """, runId,basis.revision(),dependencies.toArray(Long[]::new),
+                answer.inputBytes(),answer.dropped(),answer.toolCalls(),proposal == null ? null : encode(proposal));
+        return new History(runId,new ConversationTurn(request.query(),answer.text()),basis.revision(),List.copyOf(dependencies));
     }
 
     public List<ScopeSummaryRow> listScopes(int limit) {

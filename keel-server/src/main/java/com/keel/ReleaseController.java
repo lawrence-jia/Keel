@@ -3,7 +3,7 @@ package com.keel;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.keel.api.ToolDescriptor;
-import com.keel.memory.DefaultMemoryEngine;
+import com.keel.memory.DefaultMemoryPolicy;
 import com.keel.ServiceAccess.Caller;
 import com.keel.GlobalErrors.*;
 import jakarta.servlet.http.HttpServletRequest;
@@ -52,7 +52,7 @@ public class ReleaseController {
             } else if (serviceVersion != null || !localHooks && (!tools.isEmpty() || config.model == null)) {
                 throw new BizException("默认模式请指定 default 模型，部门工具需要绑定 Hook");
             }
-            var names = new HashSet<>(Set.of(DefaultMemoryEngine.PROPOSE_TOOL_NAME, SandboxProvider.SHELL.name()));
+            var names = new HashSet<>(Set.of(DefaultMemoryPolicy.PROPOSE_TOOL_NAME, SandboxProvider.SHELL.name()));
             for (var tool : tools) {
                 if (!valid(tool.name) || !names.add(tool.name) || tool.description == null || tool.description.isBlank())
                     throw new BizException("工具名称或描述无效");

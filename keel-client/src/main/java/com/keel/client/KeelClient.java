@@ -56,6 +56,12 @@ public final class KeelClient implements AutoCloseable {
         public RunResult result() { return result; }
     }
 
+    /** Forget short-term context while preserving the original transcript and long-term facts. */
+    public void clearHistory(String userId, String agentId, String sessionId) {
+        stub(null).withDeadlineAfter(5,TimeUnit.SECONDS).clearHistory(ClearHistoryRequest.newBuilder()
+                .setUserId(userId).setAgentId(agentId).setSessionId(sessionId).build());
+    }
+
     public void cancel(String runId) {
         stub(null).withDeadlineAfter(5,TimeUnit.SECONDS).cancel(CancelRequest.newBuilder().setRunId(runId).build());
     }

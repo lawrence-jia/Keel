@@ -7,6 +7,7 @@ service Keel {
   rpc CreateSession(CreateSessionRequest) returns (CreateSessionReply);
   rpc Query(QueryRequest) returns (stream QueryEvent);
   rpc Cancel(CancelRequest) returns (CancelReply);
+  rpc ClearHistory(ClearHistoryRequest) returns (ClearHistoryReply);
 }
 message CreateSessionRequest {
   string user_id = 1;
@@ -43,3 +44,9 @@ message RunResult {
 }
 message CancelRequest { string run_id = 1; }
 message CancelReply {}
+message ClearHistoryRequest {
+  string user_id = 1;
+  string agent_id = 2;
+  string session_id = 3;
+}
+message ClearHistoryReply {}

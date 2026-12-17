@@ -63,6 +63,16 @@ final class QueryServer extends KeelGrpc.KeelImplBase implements ServerIntercept
         }
     }
 
+    @Override public void clearHistory(ClearHistoryRequest req, StreamObserver<ClearHistoryReply> output) {
+        try {
+            streams.clearHistory(CALLER.get(),req.getUserId(),req.getAgentId(),req.getSessionId());
+            output.onNext(ClearHistoryReply.getDefaultInstance());
+            output.onCompleted();
+        } catch (RuntimeException e) {
+            reject(output,e);
+        }
+    }
+
     @Override public void cancel(CancelRequest req, StreamObserver<CancelReply> output) {
         try {
             streams.stop(CALLER.get(),req.getRunId());

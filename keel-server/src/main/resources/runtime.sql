@@ -23,6 +23,7 @@ create index if not exists idx_run_session on t_keel_run(conversation_id, status
 
 alter table t_keel_run add column if not exists release_id varchar(64);
 alter table t_keel_session add column if not exists agent_id varchar(64);
+alter table t_keel_session add column if not exists context_cutoff bigint not null default 0;
 alter table t_keel_run add column if not exists trace_id varchar(32);
 create table if not exists t_keel_event (
     sequence bigint generated always as identity primary key,

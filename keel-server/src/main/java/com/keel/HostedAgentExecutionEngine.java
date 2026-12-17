@@ -5,7 +5,7 @@ import com.keel.ServerlessRegistryService.AgentRecord;
 import com.keel.api.*;
 import com.keel.api.MemoryContextEngine.*;
 import com.keel.hook.*;
-import com.keel.memory.DefaultMemoryEngine;
+import com.keel.memory.DefaultMemoryPolicy;
 import com.keel.runtime.AgentLoop;
 import com.keel.runtime.RunContext;
 import com.keel.runtime.AgentLoop.*;
@@ -40,37 +40,31 @@ record HostedAgentExecutionEngine(MemoryContextEngine memory,
         var tools = new ArrayList<ToolDescriptor>();
         for (var tool : manifest.tools()) tools.add(tool.descriptor());
         if (config.sandboxShell()) tools.add(SandboxProvider.SHELL);
-        if (config.enableMemoryProposals()) tools.add(DefaultMemoryEngine.PROPOSE_TOOL_DESCRIPTOR);
+        if (config.enableMemoryProposals()) tools.add(DefaultMemoryPolicy.PROPOSE_TOOL_DESCRIPTOR);
 
         var hooks = finder.find(manifest, context, trace);
+        var stages = hooks.stages();
         var services = new Services() {
-            private Basis basis;
+            final RunMemory runMemory = memory.open(new Request(ids,scope,question,config.enableMemoryProposals()),
+                    stages,this::invokeOrTerminate);
 
             public HookReply invoke(HookRequest input, int step) throws Exception {
-                return hooks.invoke(context.atStep(step), input, trace);
+                return hooks.invoke(context.atStep(step),input,trace);
             }
 
-            public Recall recall(boolean skipFacts) {
+            public Recall recall() throws Exception {
                 long since = System.nanoTime();
                 progress.accept("understand");
                 var messages = new ArrayList<AgentMessage>();
                 if (config.systemPrompt() != null && !config.systemPrompt().isBlank())
                     messages.add(AgentMessage.system(config.systemPrompt()));
-                var slice = memory.load(scope, sessionId, 10_000, 6, !skipFacts);
-                basis = slice.basis();
+                var slice = runMemory.recall();
                 for (var turn : slice.history()) {
                     messages.add(AgentMessage.user(turn.question()));
                     messages.add(AgentMessage.assistant(turn.answer()));
                 }
                 trace.timed("HISTORY_LOADED", since);
                 return new Recall(messages, slice.confirmedFacts(), slice.dropped());
-            }
-
-            TurnRecord turn(Output output) {
-                // A Hook can terminate before recall. No default fact was exposed in that case.
-                if (basis == null) basis = memory.load(scope,sessionId,0,0,false).basis();
-                return new TurnRecord(trace.id,scope,sessionId,input.requestId(),question,output.answer(),
-                        basis,output.bytes(),output.dropped(),output.calls(),output.proposal());
             }
 
             public void contextBuilt(long since) { trace.timed("CONTEXT_BUILT", since); }
@@ -120,11 +114,11 @@ record HostedAgentExecutionEngine(MemoryContextEngine memory,
                 }
             }
 
-            public ToolResult execute(Call call, int step) throws Exception {
+            public String execute(Call call, int step) throws Exception {
                 return trace.call("agent.tool", () -> executeTool(call, step));
             }
 
-            private ToolResult executeTool(Call call, int step) throws Exception {
+            private String executeTool(Call call, int step) throws Exception {
                 String name = call.getName();
                 if (!Boolean.TRUE.equals(db.queryForObject("""
                         SELECT EXISTS(SELECT 1 FROM t_keel_run r JOIN t_keel_agent a ON r.agent_id=a.agent_id
@@ -136,18 +130,16 @@ record HostedAgentExecutionEngine(MemoryContextEngine memory,
                 progress.accept("tool");
                 trace.event("TOOL_STARTED", name);
                 try {
-                    ToolResult result;
+                    String result;
                     if (SandboxProvider.SHELL.name().equals(name)) {
                         String script = mapper.readTree(call.getArgumentsJson()).get("script").asText();
-                        result = new ToolResult(isolated(script, context.deadline(), trace), null);
-                    } else if (DefaultMemoryEngine.PROPOSE_TOOL_NAME.equals(name)) {
-                        var p = mapper.readValue(call.getArgumentsJson(), MemoryProposal.class);
-                        if (!p.validFor(question))
-                            throw new GlobalErrors.BizException("记忆提案需要来自当前问题");
-                        result = new ToolResult("记忆提案待确认，尚未写入。", p);
+                        result = isolated(script, context.deadline(), trace);
+                    } else if (DefaultMemoryPolicy.PROPOSE_TOOL_NAME.equals(name)) {
+                        runMemory.propose(mapper.readValue(call.getArgumentsJson(), MemoryProposal.class));
+                        result = "记忆提案待确认，尚未写入。";
                     } else {
                         var reply = invoke(HookRequest.newBuilder().setExecuteTool(call).build(), step);
-                        result = new ToolResult(reply.getToolResult(), null);
+                        result = reply.getToolResult();
                     }
                     trace.event("TOOL_FINISHED", name);
                     return result;
@@ -158,11 +150,10 @@ record HostedAgentExecutionEngine(MemoryContextEngine memory,
             }
         };
 
-        var loop = new AgentLoop(services, mapper, tools, hooks.stages(), question,
-                config.enableMemoryProposals(), context);
+        var loop = new AgentLoop(services, mapper, tools, stages, question, context);
         var output = loop.run(agent.maxToolSteps());
-        var turn = services.turn(output);
-        return new HostedExecutionResult(output.answer(), () -> memory.commit(turn));
+        context.remainingMs();
+        return new HostedExecutionResult(output.text(), services.runMemory.prepare(output));
     }
 
     private String isolated(String script, long deadline, Telemetry.Run trace) throws Exception {
