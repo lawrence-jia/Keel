@@ -2,6 +2,7 @@ package com.keel;
 
 import io.opentelemetry.api.common.*;
 import io.opentelemetry.api.trace.*;
+import io.opentelemetry.context.Context;
 import io.opentelemetry.exporter.otlp.http.metrics.OtlpHttpMetricExporter;
 import io.opentelemetry.exporter.otlp.http.trace.OtlpHttpSpanExporter;
 import io.opentelemetry.sdk.OpenTelemetrySdk;
@@ -90,7 +91,7 @@ final class Telemetry {
         final Span root;
         final String traceId;
         final long start = System.nanoTime();
-        private int step = -1;
+        private volatile int step = -1;
         private boolean ended;
 
         private long modelStart, toolStart;
@@ -106,7 +107,35 @@ final class Telemetry {
         private long elapsed(long since) { return TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - since); }
 
         void queued(long since) { record("QUEUE_WAIT", "", null, null, null, elapsed(since), null, 0, 0); }
-        void step(int index) { step = index; event("STEP_STARTED"); }
+        private Span current() {
+            var span = Span.current();
+            return traceId.equals(span.getSpanContext().getTraceId()) ? span : root;
+        }
+
+        private Span child(String name) {
+            return sdk.getTracer("keel").spanBuilder(name).setParent(Context.current().with(current()))
+                    .setAttribute("step",step).startSpan();
+        }
+
+        AutoCloseable step(int index) {
+            step = index;
+            var span = child("agent.step");
+            var scope = span.makeCurrent();
+            event("STEP_STARTED");
+            return () -> { scope.close(); span.end(); };
+        }
+
+        <T> T call(String name, Callable<T> action) throws Exception {
+            var span = child(name);
+            try (var scope = span.makeCurrent()) {
+                return action.call();
+            } catch (Exception ex) {
+                span.setStatus(StatusCode.ERROR);
+                throw ex;
+            } finally {
+                span.end();
+            }
+        }
 
         void timed(String kind, long since) {
             record(kind, "", null, null, null, elapsed(since), null, 0, 0);
@@ -155,7 +184,7 @@ final class Telemetry {
             if (hook != null) attributes.put("hook",hook).put("service.version",version).put("action",action);
             if (duration != null) attributes.put("duration.ms",duration);
             if (source != null) attributes.put("model.source",source);
-            root.addEvent(kind, attributes.build());
+            current().addEvent(kind, attributes.build());
         }
 
         synchronized void finish(String status, boolean ownsTransition) {

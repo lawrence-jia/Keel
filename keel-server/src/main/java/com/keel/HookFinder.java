@@ -5,6 +5,7 @@ import com.keel.ReleaseController.Manifest;
 import com.keel.client.KeelHooks;
 import com.keel.hook.*;
 import com.keel.runtime.HookContract;
+import com.keel.runtime.RunContext;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import org.springframework.beans.factory.annotation.Value;
@@ -12,17 +13,22 @@ import org.springframework.stereotype.Component;
 
 import java.net.InetSocketAddress;
 import java.net.URI;
+import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.TimeoutException;
 
 @Component
-record HookFinder(KeelHooks local, CredentialStore credentials, @Value("${keel.environment}") String env) {
-    static InetSocketAddress address(String target) {
+record HookFinder(KeelHooks local, HookProxyFactory proxies, CredentialStore credentials,
+                  @Value("${keel.environment}") String env) {
+    static InetSocketAddress address(String target, String env) {
         if (target == null || !target.matches("[a-zA-Z0-9.-]{1,253}:[0-9]{1,5}"))
-            throw new BizException("请提供 Hook 服务 host:port");
+            throw new BizException("请提供 Hook 服务名和端口");
         var uri = URI.create("https://" + target);
         if (uri.getHost() == null || uri.getPort() < 1 || uri.getPort() > 65535) throw new BizException("服务地址无效");
-        return InetSocketAddress.createUnresolved(uri.getHost(), uri.getPort());
+        String host = uri.getHost().toLowerCase(Locale.ROOT);
+        if (host.matches("[0-9.]+") && !("local".equals(env) && "127.0.0.1".equals(host)))
+            throw new BizException("请使用稳定的 Hook 服务名，不能绑定实例 IP");
+        return InetSocketAddress.createUnresolved(host, uri.getPort());
     }
 
     private String alias(String dept, String target, String version) {
@@ -30,7 +36,7 @@ record HookFinder(KeelHooks local, CredentialStore credentials, @Value("${keel.e
     }
 
     void setToken(String dept, String target, String version, String token) {
-        address(target);
+        address(target,env);
         if (token == null || !token.matches("[!-~]{32,512}")) throw new BizException("回调凭证无效");
         credentials.put("admin","hooks",alias(dept,target,version),token);
     }
@@ -39,30 +45,26 @@ record HookFinder(KeelHooks local, CredentialStore credentials, @Value("${keel.e
         return credentials.resolve("hooks",alias(dept,m.hookAddress(),m.serviceVersion()));
     }
 
-    HookInvoker find(Manifest m, ExecutionContext ctx, Set<String> tools, long deadline, Telemetry.Run trace)
+    HookInvoker find(Manifest m, RunContext run, Set<String> tools, Telemetry.Run trace)
             throws TimeoutException {
+        run.remainingMs();
+        var ctx = run.ids();
         if (!m.localHooks() && m.hookAddress() == null) return HookInvoker.empty();
         long start = System.nanoTime();
         String stage = m.localHooks() ? "localLookup" : "describe";
-        HookInvoker hooks = null;
         try {
-            if (m.localHooks()) {
-                var binding = local.find(ctx.getAgentId());
-                if (binding == null) throw new BizException("没有匹配的本地实现");
-                hooks = new HookInvoker(binding, null);
-            } else {
-                hooks = HookProxyFactory.connect(address(m.hookAddress()), requireToken(ctx.getDepartmentId(),m),
-                        ctx, deadline);
-            }
-            var caps = hooks.binding().capabilities();
+            var binding = m.localHooks() ? local.find(ctx.getAgentId())
+                    : trace.call("agent.hook.describe", () -> proxies.connect(
+                            address(m.hookAddress(),env), requireToken(ctx.getDepartmentId(),m), run));
+            if (binding == null) throw new BizException("没有匹配的本地实现");
+            var caps = binding.capabilities();
             if (!"v1".equals(caps.getContractVersion()) || !HookContract.NAMES.containsAll(caps.getHooksList())
                     || !caps.getToolsList().containsAll(tools)
                     || !tools.isEmpty() && !caps.getHooksList().contains("executeTool"))
                 throw new BizException("Hook 契约不兼容或缺少所需工具");
             trace.hook(stage,ctx.getServiceVersion(),"OK",start);
-            return hooks;
+            return new HookInvoker(binding);
         } catch (Exception e) {
-            if (hooks != null) hooks.close();
             throw failure(stage, ctx, trace, start, e);
         }
     }

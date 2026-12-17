@@ -4,6 +4,9 @@ import com.keel.hook.*;
 import io.grpc.*;
 import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
 import io.grpc.stub.StreamObserver;
+import io.opentelemetry.api.trace.Span;
+import io.opentelemetry.api.trace.propagation.W3CTraceContextPropagator;
+import io.opentelemetry.context.propagation.TextMapGetter;
 
 import java.io.File;
 import java.io.IOException;
@@ -17,6 +20,11 @@ public final class HookService extends HooksGrpc.HooksImplBase implements Server
     public static final Metadata.Key<String> AGENT = key("x-keel-agent-id");
     public static final Metadata.Key<String> VERSION = key("x-keel-service-version");
     private static final Context.Key<String> TARGET = Context.key("agent");
+    private static final Context.Key<Span> PARENT = Context.key("keel-parent");
+    private static final TextMapGetter<Metadata> TRACE_HEADERS = new TextMapGetter<>() {
+        public Iterable<String> keys(Metadata headers) { return headers.keys(); }
+        public String get(Metadata headers, String name) { return headers.get(key(name)); }
+    };
     private final KeelHooks hooks;
     private final Server server;
     private final byte[] bearer;
@@ -51,7 +59,12 @@ public final class HookService extends HooksGrpc.HooksImplBase implements Server
         if (header == null || !MessageDigest.isEqual(bearer, header.getBytes(US_ASCII))) status = Status.UNAUTHENTICATED;
         else if (!version.equals(headers.get(VERSION))) status = Status.FAILED_PRECONDITION;
         else if (agent == null || hooks.find(agent) == null) status = Status.NOT_FOUND;
-        else return Contexts.interceptCall(Context.current().withValue(TARGET, agent), call, headers, next);
+        else {
+            var parent = W3CTraceContextPropagator.getInstance().extract(
+                    io.opentelemetry.context.Context.root(), headers, TRACE_HEADERS);
+            var ctx = Context.current().withValues(TARGET, agent, PARENT, Span.fromContext(parent));
+            return Contexts.interceptCall(ctx, call, headers, next);
+        }
         call.close(status, new Metadata());
         return new ServerCall.Listener<>() {};
     }
@@ -67,7 +80,8 @@ public final class HookService extends HooksGrpc.HooksImplBase implements Server
             out.onError(Status.PERMISSION_DENIED.asRuntimeException());
             return;
         }
-        try {
+        var parent = Span.current().getSpanContext().isValid() ? Span.current() : PARENT.get();
+        try (var scope = parent.makeCurrent()) {
             out.onNext(hooks.find(TARGET.get()).invoker().invoke(request));
             out.onCompleted();
         } catch (Exception e) {

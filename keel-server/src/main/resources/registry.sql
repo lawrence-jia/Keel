@@ -30,17 +30,6 @@ CREATE TABLE IF NOT EXISTS t_keel_agent_mcp_grant (
     primary key (agent_id, mcp_code)
 );
 
-CREATE TABLE IF NOT EXISTS t_keel_session_messages (
-    conversation_id varchar(64) not null,
-    agent_id varchar(64) not null,
-    user_id varchar(64) not null,
-    scope varchar(128) not null,
-    scope_label varchar(255),
-    messages_json text not null,
-    update_time timestamp not null default current_timestamp,
-    primary key (conversation_id, agent_id)
-);
-
 CREATE TABLE IF NOT EXISTS t_keel_audit_log (
     id varchar(32) primary key,
     actor varchar(64) not null,

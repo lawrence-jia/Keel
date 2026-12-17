@@ -5,14 +5,12 @@ import com.keel.api.*;
 import com.keel.api.MemoryContextEngine.MemoryProposal;
 import com.keel.hook.*;
 import java.util.*;
-import java.util.concurrent.TimeoutException;
 
 import static com.keel.hook.Action.*;
 
 /** One instance per run. Only the loop advances the step or commits a tool result. */
 public final class AgentLoop {
-    public record Output(String answer, List<AgentMessage> messages, int bytes,
-                         int dropped, int calls, MemoryProposal proposal) {}
+    public record Output(String answer, int bytes, int dropped, int calls, MemoryProposal proposal) {}
     public record Recall(List<AgentMessage> history, Map<String,String> facts, int dropped) {}
     public record ToolResult(String content, MemoryProposal proposal) {}
     public interface Services {
@@ -22,7 +20,7 @@ public final class AgentLoop {
         void modelFinished(ModelResult result, boolean custom);
         void authorize(Call call, String originalName) throws Exception;
         ToolResult execute(Call call, int step) throws Exception;
-        void step(int step);
+        AutoCloseable step(int step);
         void contextBuilt(long since);
     }
 
@@ -34,14 +32,14 @@ public final class AgentLoop {
     private final String query;
     private final boolean memoryEnabled;
     private final int inputLimit;
-    private final long deadline;
+    private final RunContext context;
     private final List<AgentMessage> messages = new ArrayList<>();
     private int step, calls, bytes, dropped, currentBytes;
     private MemoryProposal proposal;
     private final Set<String> toolCallIds = new HashSet<>();
 
     public AgentLoop(Services services, ObjectMapper json, List<ToolDescriptor> tools, Set<String> hooks,
-                     String query, boolean memoryEnabled, int inputLimit, long deadline) {
+                     String query, boolean memoryEnabled, int inputLimit, RunContext context) {
         this.services = services;
         this.json = json;
         this.tools = tools;
@@ -49,7 +47,7 @@ public final class AgentLoop {
         this.query = query;
         this.memoryEnabled = memoryEnabled;
         this.inputLimit = inputLimit;
-        this.deadline = deadline;
+        this.context = context;
     }
 
     public Output run(int limit) throws Exception {
@@ -63,7 +61,6 @@ public final class AgentLoop {
         var finish = hook(HookRequest.newBuilder().setOnRunFinish(answer));
         if (finish.getAction() == MODIFY) answer = finish.getAnswer();
         if (answer.isBlank() || answer.length() > 16000) throw new IllegalArgumentException("最终回答无效");
-        messages.add(AgentMessage.assistant(answer));
         var write = MemoryWrite.newBuilder().setQuery(query).setAnswer(answer);
         if (proposal != null) write.setProposal(Proposal.newBuilder().setKey(proposal.key()).setValue(proposal.value()));
         var policy = hook(HookRequest.newBuilder().setBeforeMemoryWrite(write));
@@ -75,7 +72,7 @@ public final class AgentLoop {
                 throw new IllegalArgumentException("记忆提案无效");
             proposal = new MemoryProposal(p.getKey(), p.getValue());
         }
-        return new Output(answer, List.copyOf(messages), bytes, dropped, calls, proposal);
+        return new Output(answer, bytes, dropped, calls, proposal);
     }
 
     private void initialize() throws Exception {
@@ -97,50 +94,58 @@ public final class AgentLoop {
 
     private String decide(int limit) throws Exception {
         for (; step < limit; step++) {
-            check();
-            services.step(step);
-            long since = System.nanoTime();
-            var prepared = prepare();
-            services.contextBuilt(since);
-            HookReply before = PASS;
-            if (hooks.contains("beforeLLM")) {
-                var input = ModelInput.newBuilder().setMessages(Chat.encode(prepared));
-                for (var t : tools) input.addTools(Tool.newBuilder().setName(t.name())
-                        .setDescription(t.description()).setSchemaJson(t.parametersJsonSchema()));
-                before = hook(HookRequest.newBuilder().setBeforeLlm(input));
-            }
-            if (before.hasMessages()) prepared = fit(Chat.decode(before.getMessages()));
-            bytes += currentBytes;
-            check();
-            var result = before.hasModel() ? before.getModel() : services.infer(prepared, tools);
-            HookContract.validateModel(result);
-            services.modelFinished(result, before.hasModel());
-            var after = hook(HookRequest.newBuilder().setAfterLlm(result));
-            if (after.hasModel()) result = after.getModel();
-            if (result.getToolCallsCount() == 0) return result.getContent();
-            if (step + 1 >= limit || calls + result.getToolCallsCount() > 64) break;
-            var batch = new ArrayList<Call>();
-            for (var call : result.getToolCallsList()) {
-                if (!toolCallIds.add(call.getId())) throw new IllegalArgumentException("本轮工具调用 ID 重复");
-                services.authorize(call, call.getName());
-                var change = hook(HookRequest.newBuilder().setBeforeTool(call));
-                var selected = change.hasCall() ? change.getCall() : call;
-                if (change.hasCall()) services.authorize(selected, call.getName());
-                batch.add(selected);
-            }
-            messages.add(AgentMessage.assistantToolCalls(result.getContent(), batch.stream().map(Chat::decode).toList()));
-            for (var call : batch) {
-                check();
-                var observation = services.execute(call, step);
-                calls++;
-                if (observation.proposal() != null) proposal = observation.proposal();
-                var response = hook(HookRequest.newBuilder().setAfterTool(Observation.newBuilder()
-                        .setCall(call).setContent(observation.content())));
-                messages.add(AgentMessage.toolResult(call.getId(), call.getName(),
-                        response.hasToolResult() ? response.getToolResult() : observation.content()));
+            context.remainingMs();
+            try (var scope = services.step(step)) {
+                var answer = decideStep(limit);
+                if (answer != null) return answer;
             }
         }
         throw new IllegalStateException("超过循环或工具上限");
+    }
+
+    private String decideStep(int limit) throws Exception {
+        long since = System.nanoTime();
+        var prepared = prepare();
+        services.contextBuilt(since);
+        HookReply before = PASS;
+        if (hooks.contains("beforeLLM")) {
+            var input = ModelInput.newBuilder().setMessages(Chat.encode(prepared));
+            for (var t : tools) input.addTools(Tool.newBuilder().setName(t.name())
+                    .setDescription(t.description()).setSchemaJson(t.parametersJsonSchema()));
+            before = hook(HookRequest.newBuilder().setBeforeLlm(input));
+        }
+        if (before.hasMessages()) prepared = fit(Chat.decode(before.getMessages()));
+        bytes += currentBytes;
+        context.remainingMs();
+        var result = before.hasModel() ? before.getModel() : services.infer(prepared, tools);
+        HookContract.validateModel(result);
+        services.modelFinished(result, before.hasModel());
+        var after = hook(HookRequest.newBuilder().setAfterLlm(result));
+        if (after.hasModel()) result = after.getModel();
+        if (result.getToolCallsCount() == 0) return result.getContent();
+        if (step + 1 >= limit || calls + result.getToolCallsCount() > 64)
+            throw new IllegalStateException("超过循环或工具上限");
+        var batch = new ArrayList<Call>();
+        for (var call : result.getToolCallsList()) {
+            if (!toolCallIds.add(call.getId())) throw new IllegalArgumentException("本轮工具调用 ID 重复");
+            services.authorize(call, call.getName());
+            var change = hook(HookRequest.newBuilder().setBeforeTool(call));
+            var selected = change.hasCall() ? change.getCall() : call;
+            if (change.hasCall()) services.authorize(selected, call.getName());
+            batch.add(selected);
+        }
+        messages.add(AgentMessage.assistantToolCalls(result.getContent(), batch.stream().map(Chat::decode).toList()));
+        for (var call : batch) {
+            context.remainingMs();
+            var observation = services.execute(call, step);
+            calls++;
+            if (observation.proposal() != null) proposal = observation.proposal();
+            var response = hook(HookRequest.newBuilder().setAfterTool(Observation.newBuilder()
+                    .setCall(call).setContent(observation.content())));
+            messages.add(AgentMessage.toolResult(call.getId(), call.getName(),
+                    response.hasToolResult() ? response.getToolResult() : observation.content()));
+        }
+        return null;
     }
 
     private List<AgentMessage> prepare() throws Exception {
@@ -157,17 +162,12 @@ public final class AgentLoop {
     }
 
     private HookReply hook(HookRequest.Builder builder) throws Exception {
-        check();
+        context.remainingMs();
         var input = builder.build();
         if (!hooks.contains(HookContract.name(input))) return PASS;
         var reply = services.invoke(input, step);
         if (reply.getAction() == TERMINATE) throw new Terminate(reply.getAnswer());
         return reply;
-    }
-
-    private void check() throws Exception {
-        if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
-        if (System.currentTimeMillis() >= deadline) throw new TimeoutException();
     }
 
     private static final class Terminate extends Exception {

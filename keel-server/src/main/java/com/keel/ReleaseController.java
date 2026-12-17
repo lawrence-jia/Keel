@@ -36,11 +36,11 @@ public class ReleaseController {
             if (value != null) throw new IllegalArgumentException("不支持的发布字段");
         }
 
-        void validate() {
+        void validate(String env) {
             if (config.model != null && !"default".equals(config.model)) throw new BizException("未知默认模型");
             if (hookAddress != null) {
                 if (localHooks || !valid(serviceVersion)) throw new BizException("远程 Hook 需要独立绑定和版本");
-                HookFinder.address(hookAddress);
+                HookFinder.address(hookAddress,env);
             } else if (serviceVersion != null || !localHooks && (!tools.isEmpty() || config.model == null)) {
                 throw new BizException("默认模式请指定 default 模型，部门工具需要绑定 Hook");
             }
@@ -144,7 +144,7 @@ public class ReleaseController {
         String dept = rows.get(0);
         caller.requirePublish(dept);
         if (m.config.sandboxShell && !caller.admin()) throw new ForbiddenException();
-        m.validate();
+        m.validate(env);
         String release = "rel_" + UUID.randomUUID().toString().replace("-", "");
         String manifest = encode(m);
         try {
@@ -215,7 +215,7 @@ public class ReleaseController {
                     """, code, code, dept, release, encode(tools), m.agentId);
             if (count != 1) throw new IllegalArgumentException("MCP 标识已被占用");
         });
-        var subs = providers.keySet().stream().map(code -> new McpSubView(code, m.localHooks ? "local" : m.hookAddress)).toList();
+        var subs = providers.keySet().stream().map(code -> new McpSubView(code, m.localHooks ? "local" : "remote")).toList();
         db.update("""
                 UPDATE t_keel_agent SET release_id=?,system_prompt=?,enable_memory_proposals=?,
                 tools_json=?,requested_mcps_json=?,update_time=now() WHERE agent_id=?

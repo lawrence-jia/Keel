@@ -104,27 +104,19 @@ public class ServerlessRegistryService {
                 """, Boolean.class, code, tool));
     }
 
-    // Only the winner of the Run's terminal transition writes the conversation trace.
-    void saveSession(String session, AgentRecord agent, String userId, String scope, List<AgentMessage> messages) {
-        int rows = jdbc.update("""
-                INSERT INTO t_keel_session_messages(conversation_id,agent_id,user_id,scope,scope_label,messages_json)
-                VALUES(?,?,?,?,?,?)
-                ON CONFLICT(conversation_id,agent_id) DO UPDATE SET messages_json=excluded.messages_json,
-                    scope_label=excluded.scope_label,update_time=now()
-                WHERE t_keel_session_messages.user_id=excluded.user_id AND t_keel_session_messages.scope=excluded.scope
-                """,session,agent.agentId(),userId,scope,agent.name()+" · "+userId,writeJson(messages));
-        if (rows != 1) throw new BizException("会话不存在");
-    }
-
     private List<SessionTraceView> traces(String session) {
-        String filter = session == null ? "" : "WHERE conversation_id=?";
+        String filter = session == null ? "" : " AND s.conversation_id=?";
         Object[] args = session == null ? new Object[0] : new Object[]{session};
         return jdbc.query("""
-                SELECT conversation_id,agent_id,user_id,scope,scope_label,messages_json,update_time
-                FROM t_keel_session_messages
-                """ + filter + " ORDER BY update_time DESC LIMIT 20", (rs,i) -> new SessionTraceView(
-                rs.getString(1),rs.getString(2),rs.getString(3),rs.getString(4),rs.getString(5),
-                readList(rs.getString(6), AgentMessage.class),rs.getTimestamp(7).toInstant().toString()),args);
+                SELECT s.conversation_id,s.agent_id,s.user_id,a.name,s.last_time
+                FROM t_keel_session s JOIN t_keel_agent a ON s.agent_id=a.agent_id
+                WHERE EXISTS (SELECT 1 FROM t_keel_run r WHERE r.conversation_id=s.conversation_id
+                    AND r.agent_id=s.agent_id AND r.user_id=s.user_id AND r.status='SUCCESS')
+                """ + filter + " ORDER BY s.last_time DESC LIMIT 20", (rs,i) -> {
+            String agent = rs.getString(2), user = rs.getString(3);
+            return new SessionTraceView(rs.getString(1),agent,user,computeScope(user,agent),
+                    rs.getString(4)+" · "+user,List.of(),rs.getTimestamp(5).toInstant().toString());
+        },args);
     }
 
     public RegistryView getAdminRegistryView() {
@@ -141,8 +133,19 @@ public class ServerlessRegistryService {
     }
 
     public SessionTraceView getSessionTrace(String conversationId) {
-        return traces(conversationId).stream().findFirst().orElseThrow(() ->
+        var session = traces(conversationId).stream().findFirst().orElseThrow(() ->
                 new BizException(HttpStatus.NOT_FOUND,"A000404","未找到该会话的消息轨迹"));
+        var messages = jdbc.query("""
+                SELECT m.id,m.role,m.content FROM (
+                    SELECT user_message_id,assistant_message_id,finished_at,id FROM t_keel_run
+                    WHERE conversation_id=? AND agent_id=? AND user_id=? AND status='SUCCESS'
+                    ORDER BY finished_at DESC,id DESC LIMIT 20
+                ) r JOIN t_keel_message m ON m.id IN (r.user_message_id,r.assistant_message_id)
+                WHERE m.conversation_id=? ORDER BY r.finished_at,r.id,m.id=r.assistant_message_id
+                """,(rs,i) -> new AgentMessage(rs.getString(1),AgentMessage.Role.valueOf(rs.getString(2).toUpperCase(Locale.ROOT)),
+                        rs.getString(3),null,null,null,null),conversationId,session.agentId(),session.userId(),conversationId);
+        return new SessionTraceView(conversationId,session.agentId(),session.userId(),session.scope(),
+                session.scopeLabel(),messages,session.updateTime());
     }
 
     public RegistryView setAgentStatus(String agentId, String status, String actor) {
@@ -209,13 +212,13 @@ public class ServerlessRegistryService {
 
     public Map<String, String> buildScopeLabelMap() {
         Map<String, String> labels = new HashMap<>();
-        try {
-            jdbc.query("SELECT DISTINCT scope, scope_label FROM t_keel_session_messages WHERE scope_label IS NOT NULL AND scope_label <> ''",
-                    rs -> {
-                        labels.put(rs.getString(1), rs.getString(2));
-                    });
-        } catch (Exception ignored) {
-        }
+        jdbc.query("""
+                SELECT DISTINCT s.user_id,s.agent_id,a.name FROM t_keel_session s
+                JOIN t_keel_agent a ON a.agent_id=s.agent_id
+                """, rs -> {
+            String user = rs.getString(1);
+            labels.put(computeScope(user,rs.getString(2)),rs.getString(3)+" · "+user);
+        });
         return labels;
     }
 
@@ -283,14 +286,6 @@ public class ServerlessRegistryService {
                     rs.getTimestamp(7) == null ? null : rs.getTimestamp(7).toInstant().toString()
             );
         });
-    }
-
-    private String writeJson(Object obj) {
-        try {
-            return mapper.writeValueAsString(obj);
-        } catch (Exception ex) {
-            throw new IllegalStateException(ex);
-        }
     }
 
     private <T> List<T> readList(String raw, Class<T> type) {
