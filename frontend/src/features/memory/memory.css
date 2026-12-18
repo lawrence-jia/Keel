@@ -1,0 +1,273 @@
+.scope-toggle {
+  display: none;
+}
+.memory {
+  grid-template-columns: minmax(245px, 0.77fr) minmax(0, 1.75fr);
+}
+.memory .directory-panel {
+  position: sticky;
+  top: 16px;
+}
+.memory .controls {
+  padding: 16px;
+}
+.memory .check {
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+  gap: 6px;
+}
+.memory .check input {
+  width: 14px;
+}
+.memory .controls .row {
+  margin-top: 12px;
+  gap: 5px;
+}
+.memory .controls .row small {
+  margin: 0;
+}
+.memory .scope-list {
+  max-height: calc(100dvh - 175px);
+}
+.scope-summary,
+.change-target,
+.memory-notice,
+.no-facts {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.scope-summary {
+  justify-content: space-between;
+  padding: 24px 24px 5px;
+  flex-wrap: wrap;
+}
+.scope-summary h2 {
+  font-size: 17px;
+}
+.scope-summary .row {
+  gap: 7px;
+}
+.revision {
+  background: #f1f4f8;
+  padding: 0 7px;
+  border-radius: 5px;
+  color: #516985;
+}
+.memory-panel .tabs button {
+  height: 58px;
+}
+.memory-panel .tabs button:hover:not(:disabled) {
+  height: 58px;
+}
+.memory-panel .tabs button:nth-child(2) span {
+  color: #96511e;
+  background: #fff1db;
+}
+.memory-tools {
+  padding: 18px 24px;
+}
+.memory-tools .field {
+  flex: 1;
+  max-width: 320px;
+}
+.memory-tools input {
+  min-height: 36px;
+  padding-block: 7px;
+  font-size: 13px;
+}
+.memory-notice {
+  padding: 12px 24px;
+  color: var(--green);
+  background: #effbf6;
+  font-size: 13px;
+}
+.facts-list,
+.proposals {
+  padding: 0 24px 10px;
+}
+.fact {
+  display: grid;
+  align-items: center;
+  grid-template-columns: minmax(88px, 1fr) minmax(120px, 2.3fr) auto;
+  gap: 16px;
+  padding: 14px 0;
+  border-top: 1px solid var(--line);
+}
+.fact pre,
+.comparison pre {
+  font: inherit;
+  max-height: 200px;
+  overflow: auto;
+}
+.fact .row {
+  gap: 3px;
+}
+.fact svg.lucide {
+  width: 16px;
+  height: 16px;
+}
+.fact .remove:hover:not(:disabled) {
+  color: var(--red);
+  background: #fff1ef;
+}
+.proposals article {
+  padding-block: 20px;
+}
+.proposals article + article {
+  border-top: 1px solid var(--line);
+}
+.comparison {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  margin-block: 14px;
+}
+.comparison > div {
+  background: #f4f7fa;
+  padding: 14px 16px;
+  border-radius: 9px;
+}
+.comparison small {
+  display: block;
+  margin-bottom: 4px;
+  font-weight: 500;
+}
+.comparison .replacement {
+  background: #eaf7f3;
+}
+.replacement small,
+.replacement pre {
+  color: #09634c;
+}
+.comparison .removal {
+  background: #fff1ee;
+}
+.removal small,
+.removal pre {
+  color: var(--red);
+}
+.no-facts {
+  flex-direction: column;
+  text-align: center;
+  padding: 50px 6px;
+}
+.no-facts h3 {
+  margin: 0;
+}
+.no-facts svg.lucide {
+  width: 36px;
+  height: 36px;
+  color: var(--muted);
+  stroke-width: 1.35;
+}
+.change-target {
+  border-bottom: 1px solid var(--line);
+  margin: 0 0 18px;
+  padding-bottom: 14px;
+}
+.change-target small {
+  margin-left: auto;
+  flex: none;
+}
+.editor .count {
+  text-align: right;
+  margin-top: -13px;
+}
+.editor .comparison {
+  margin-top: -8px;
+}
+@media (max-width: 1120px) {
+  .fact {
+    grid-template-columns: 1fr auto;
+    gap: 2px 10px;
+  }
+  .fact pre {
+    grid-column: 1/-1;
+  }
+  .fact .row {
+    grid-area: 1/2;
+  }
+}
+@media (max-width: 900px) {
+  .memory .directory-panel {
+    position: static;
+  }
+  .memory .scope-list {
+    max-height: 50vh;
+  }
+  .scope-summary,
+  .memory-tools,
+  .memory-notice,
+  .facts-list,
+  .proposals {
+    padding-inline: 16px;
+  }
+}
+@media (max-width: 720px) {
+  .memory {
+    grid-template-columns: 1fr;
+  }
+  .memory .scope-list {
+    max-height: 245px;
+    padding: 5px;
+  }
+  .scope-toggle {
+    display: flex;
+  }
+  .directory-panel.collapsed {
+    display: none;
+  }
+  .memory .controls {
+    padding: 12px;
+  }
+  .scope-summary {
+    padding-top: 16px;
+  }
+  .scope-summary h2 {
+    font-size: 15px;
+  }
+  .scope-summary .emblem {
+    display: none;
+  }
+  .scope-summary .button {
+    font-size: 12px;
+    padding: 5px 9px;
+  }
+  .memory .scope-list button {
+    gap: 0;
+    padding-block: 6px;
+  }
+  .memory .scope-list button b {
+    font-size: 13px;
+  }
+  .memory-tools {
+    gap: 8px;
+  }
+  .memory-tools .field {
+    padding-inline: 8px;
+    gap: 6px;
+  }
+  .memory-tools button,
+  .proposals button:not(.icon) {
+    font-size: 12px;
+    padding-inline: 9px;
+  }
+  .memory-panel .tabs button,
+  .memory-panel .tabs button:hover:not(:disabled) {
+    height: 51px;
+  }
+  .memory-tools input {
+    font-size: 12px;
+  }
+  .comparison {
+    grid-template-columns: 1fr;
+  }
+  .comparison > div {
+    padding: 10px 12px;
+  }
+  .proposals article .row {
+    gap: 6px;
+  }
+}
