@@ -1,8 +1,5 @@
 package com.keel;
 
-import com.keel.api.MemoryContextEngine;
-import com.keel.memory.*;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.scheduling.annotation.EnableScheduling;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.SpringApplication;
@@ -18,12 +15,6 @@ import java.util.concurrent.TimeUnit;
 public class KeelApplication {
     public static void main(String[] args) {
         SpringApplication.run(KeelApplication.class, args);
-    }
-
-    @Bean
-    @ConditionalOnMissingBean(MemoryContextEngine.class)
-    MemoryContextEngine memoryEngine(MemoryData data, DefaultMemoryPolicy policy) {
-        return new MemoryCenter(data,policy);
     }
 
     @Bean(destroyMethod = "shutdown")

@@ -1,5 +1,6 @@
 package com.keel.client;
 
+import com.keel.hook.ExecutionContext;
 import com.keel.protocol.*;
 import io.grpc.*;
 import io.grpc.stub.MetadataUtils;
@@ -8,7 +9,7 @@ import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
 /** Reuse one channel. The caller owns channels supplied via the public constructor. */
-public final class KeelClient implements AutoCloseable {
+public final class KeelClient implements AutoCloseable, MemoryAccess {
     private final Channel channel;
     private final String token;
     private final boolean owned;
@@ -54,6 +55,34 @@ public final class KeelClient implements AutoCloseable {
         }
 
         public RunResult result() { return result; }
+    }
+
+    private static MemoryTarget target(String userId, String agentId, String sessionId) {
+        return MemoryTarget.newBuilder().setUserId(userId).setAgentId(agentId).setSessionId(sessionId).build();
+    }
+
+    @Override public MemoryPage readMemory(ExecutionContext ctx, MemoryRead options) {
+        if (ctx.getRunId().isBlank()) throw new IllegalArgumentException("Missing Run context");
+        return stub(null).withDeadlineAfter(Math.min(5000,ctx.getRemainingMs()),TimeUnit.MILLISECONDS)
+                .readMemory(ReadMemoryRequest.newBuilder().setRunId(ctx.getRunId()).setOptions(options)
+                        .setTarget(target(ctx.getUserId(),ctx.getAgentId(),ctx.getSessionId())).build());
+    }
+
+    public MemoryPage readMemory(String userId, String agentId, String sessionId, MemoryRead options) {
+        return stub(null).withDeadlineAfter(5,TimeUnit.SECONDS).readMemory(ReadMemoryRequest.newBuilder()
+                .setTarget(target(userId,agentId,sessionId)).setOptions(options).build());
+    }
+
+    public MemoryPage putFact(String userId, String agentId, String sessionId, long revision, String key, String value) {
+        return stub(null).withDeadlineAfter(5,TimeUnit.SECONDS).changeFact(ChangeFactRequest.newBuilder()
+                .setTarget(target(userId,agentId,sessionId)).setExpectedRevision(revision)
+                .setKey(key).setValue(value).build());
+    }
+
+    public MemoryPage deleteFact(String userId, String agentId, String sessionId, long revision, String key) {
+        return stub(null).withDeadlineAfter(5,TimeUnit.SECONDS).changeFact(ChangeFactRequest.newBuilder()
+                .setTarget(target(userId,agentId,sessionId)).setExpectedRevision(revision)
+                .setKey(key).setDelete(true).build());
     }
 
     /** Forget short-term context while preserving the original transcript and long-term facts. */

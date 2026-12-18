@@ -7,6 +7,8 @@ service Keel {
   rpc CreateSession(CreateSessionRequest) returns (CreateSessionReply);
   rpc Query(QueryRequest) returns (stream QueryEvent);
   rpc Cancel(CancelRequest) returns (CancelReply);
+  rpc ReadMemory(ReadMemoryRequest) returns (MemoryPage);
+  rpc ChangeFact(ChangeFactRequest) returns (MemoryPage);
   rpc ClearHistory(ClearHistoryRequest) returns (ClearHistoryReply);
 }
 message CreateSessionRequest {
@@ -50,3 +52,46 @@ message ClearHistoryRequest {
   string session_id = 3;
 }
 message ClearHistoryReply {}
+
+// Only the server derives the storage namespace. The SDK binds Hook reads to their Run.
+message MemoryTarget {
+  string user_id = 1;
+  string agent_id = 2;
+  string session_id = 3;
+}
+message MemoryRead {
+  int32 history_limit = 1;
+  int64 before = 2;
+  string query = 3;
+  int32 top_k = 4;
+}
+message ReadMemoryRequest {
+  MemoryTarget target = 1;
+  MemoryRead options = 2;
+  string run_id = 3;
+}
+message MemoryTurn {
+  string run_id = 1;
+  string question = 2;
+  string answer = 3;
+}
+message Episode {
+  MemoryTurn turn = 1;
+  double distance = 2;
+}
+message MemoryPage {
+  int64 revision = 1;
+  map<string,string> facts = 2;
+  repeated MemoryTurn history = 3;
+  int64 next_before = 4;
+  repeated Episode episodes = 5;
+}
+message ChangeFactRequest {
+  MemoryTarget target = 1;
+  optional int64 expected_revision = 2;
+  string key = 3;
+  oneof change {
+    string value = 4;
+    bool delete = 5;
+  }
+}

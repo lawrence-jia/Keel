@@ -2,7 +2,6 @@ package com.keel.memory;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.keel.api.MemoryContextEngine.Request;
 import com.keel.memory.MemoryStore.*;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -16,7 +15,7 @@ import java.util.ArrayList;
 @ConditionalOnProperty(name = "keel.memory.redis", havingValue = "true")
 record HistoryCache(StringRedisTemplate redis, ObjectMapper json, @Value("${keel.environment}") String environment) {
     private String key(Request request) {
-        return "keel:" + environment + ":history:v1:" + request.scope() + ":" + request.ids().getSessionId();
+        return "keel:" + environment + ":history:v1:" + request.scope() + ":" + request.session();
     }
 
     Window get(Request request) throws JsonProcessingException {

@@ -3,7 +3,8 @@ package com.keel;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.keel.ServerlessRegistryService.AgentRecord;
 import com.keel.api.*;
-import com.keel.api.MemoryContextEngine.*;
+import com.keel.memory.MemoryData;
+import com.keel.memory.MemoryStore.*;
 import com.keel.hook.*;
 import com.keel.memory.DefaultMemoryPolicy;
 import com.keel.runtime.AgentLoop;
@@ -19,7 +20,7 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 @Service
-record HostedAgentExecutionEngine(MemoryContextEngine memory,
+record HostedAgentExecutionEngine(MemoryData memory, DefaultMemoryPolicy defaults,
                                   JdbcTemplate db, ObjectMapper mapper, HookFinder finder,
                                   LlmClient model, SandboxProvider sandbox,
                                   @Value("${keel.max-input-bytes}") int inputLimit) {
@@ -44,27 +45,40 @@ record HostedAgentExecutionEngine(MemoryContextEngine memory,
 
         var hooks = finder.find(manifest, context, trace);
         var stages = hooks.stages();
+        var request = new Request(scope,sessionId,trace.id,question);
         var services = new Services() {
-            final RunMemory runMemory = memory.open(new Request(ids,scope,question,config.enableMemoryProposals()),
-                    stages,this::invokeOrTerminate);
+            Context snapshot;
+            Basis basis;
+            MemoryProposal candidate;
+            boolean index;
 
             public HookReply invoke(HookRequest input, int step) throws Exception {
                 return hooks.invoke(context.atStep(step),input,trace);
             }
 
-            public Recall recall() throws Exception {
+            public Recall recall(boolean includeFacts) {
                 long since = System.nanoTime();
                 progress.accept("understand");
                 var messages = new ArrayList<AgentMessage>();
                 if (config.systemPrompt() != null && !config.systemPrompt().isBlank())
                     messages.add(AgentMessage.system(config.systemPrompt()));
-                var slice = runMemory.recall();
+                snapshot = memory.load(request,DefaultMemoryPolicy.WINDOW);
+                var slice = defaults.recall(request,snapshot,includeFacts);
+                basis = slice.basis();
+                index = includeFacts;
                 for (var turn : slice.history()) {
                     messages.add(AgentMessage.user(turn.question()));
                     messages.add(AgentMessage.assistant(turn.answer()));
                 }
                 trace.timed("HISTORY_LOADED", since);
-                return new Recall(messages, slice.confirmedFacts(), slice.dropped());
+                return new Recall(messages, slice.facts(), slice.dropped());
+            }
+
+            public Proposal proposal() {
+                // An early answer can bypass recall. Pin its version before the write Hook.
+                if (basis == null) basis = memory.emptyBasis(request);
+                return candidate == null ? null : Proposal.newBuilder()
+                        .setKey(candidate.key()).setValue(candidate.value()).build();
             }
 
             public void contextBuilt(long since) { trace.timed("CONTEXT_BUILT", since); }
@@ -135,7 +149,8 @@ record HostedAgentExecutionEngine(MemoryContextEngine memory,
                         String script = mapper.readTree(call.getArgumentsJson()).get("script").asText();
                         result = isolated(script, context.deadline(), trace);
                     } else if (DefaultMemoryPolicy.PROPOSE_TOOL_NAME.equals(name)) {
-                        runMemory.propose(mapper.readValue(call.getArgumentsJson(), MemoryProposal.class));
+                        candidate = defaults.validate(mapper.readValue(call.getArgumentsJson(),MemoryProposal.class),
+                                question,config.enableMemoryProposals());
                         result = "记忆提案待确认，尚未写入。";
                     } else {
                         var reply = invoke(HookRequest.newBuilder().setExecuteTool(call).build(), step);
@@ -153,7 +168,12 @@ record HostedAgentExecutionEngine(MemoryContextEngine memory,
         var loop = new AgentLoop(services, mapper, tools, stages, question, context);
         var output = loop.run(agent.maxToolSteps());
         context.remainingMs();
-        return new HostedExecutionResult(output.text(), services.runMemory.prepare(output));
+        var p = output.proposal();
+        var proposal = defaults.validate(p == null ? null : new MemoryProposal(p.getKey(),p.getValue()),
+                question,config.enableMemoryProposals());
+        var turn = new Turn(output.text(),output.inputBytes(),output.dropped(),output.toolCalls(),proposal);
+        return new HostedExecutionResult(output.text(),
+                () -> memory.commit(request,services.snapshot,services.basis,turn,services.index));
     }
 
     private String isolated(String script, long deadline, Telemetry.Run trace) throws Exception {

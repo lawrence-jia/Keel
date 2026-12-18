@@ -9,6 +9,7 @@ import java.util.concurrent.TimeoutException;
 
 /** One immutable binding per run. Local calls and RPC replies follow the same contract. */
 record HookInvoker(KeelHooks.Binding binding) {
+    static final io.grpc.Context.Key<ExecutionContext> CURRENT = io.grpc.Context.key("keel-hook");
     private static final int MAX_HOOK_BYTES = 4 * 1024 * 1024;
 
     static HookInvoker empty() {
@@ -26,7 +27,8 @@ record HookInvoker(KeelHooks.Binding binding) {
         try {
             return trace.call("agent.hook." + name, () -> {
                 if (input.getSerializedSize() > MAX_HOOK_BYTES) throw new IllegalArgumentException("Hook 输入过大");
-                var reply = binding.invoker().invoke(input);
+                var reply = io.grpc.Context.current().withValue(CURRENT,context)
+                        .call(() -> binding.invoker().invoke(input));
                 if (reply.getSerializedSize() > MAX_HOOK_BYTES) throw new IllegalArgumentException("Hook 输出过大");
                 HookContract.validate(input, reply);
                 trace.hook(name, context.getServiceVersion(), reply.getAction().name(), start);

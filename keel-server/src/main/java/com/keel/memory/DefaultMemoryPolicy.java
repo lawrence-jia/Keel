@@ -1,15 +1,16 @@
 package com.keel.memory;
 
 import com.keel.api.ToolDescriptor;
-import com.keel.api.MemoryContextEngine.*;
+import com.keel.protocol.Episode;
+import com.keel.memory.MemoryStore.*;
 import org.springframework.stereotype.Component;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 
 @Component
-public class DefaultMemoryPolicy {
-    static final int WINDOW = 6;
-    static final int HISTORY_BYTES = 10_000;
+public record DefaultMemoryPolicy(MemoryData data) {
+    public static final int WINDOW = 6;
+    public static final int HISTORY_BYTES = 10_000;
     public static final String PROPOSE_TOOL_NAME = "propose_memory";
 
     public static final ToolDescriptor PROPOSE_TOOL_DESCRIPTOR = new ToolDescriptor(
@@ -25,10 +26,33 @@ public class DefaultMemoryPolicy {
                     }
                     """);
 
-    public ContextSlice select(MemoryStore.Context context, int maxBytes, boolean includeFacts) {
+    public record Selection(Basis basis, Map<String,String> facts, List<ConversationTurn> history, int dropped) {}
+
+    public MemoryProposal validate(MemoryProposal proposal, String query, boolean enabled) {
+        if (proposal == null) return null;
+        if (!enabled || !verbatim(query,proposal.key(),100) || !verbatim(query,proposal.value(),500))
+            throw new IllegalArgumentException("记忆提案无效");
+        return proposal;
+    }
+
+    private static boolean verbatim(String query, String text, int max) {
+        return text != null && !text.isBlank() && text.length() <= max && query.contains(text);
+    }
+
+    public Selection recall(Request request, Context context, boolean includeFacts) {
+        var episodes = includeFacts ? data.search(request,context.snapshot(),3) : List.<Episode>of();
+        return select(context,HISTORY_BYTES,includeFacts,episodes);
+    }
+
+    public Selection select(Context context, int maxBytes, boolean includeFacts, List<Episode> episodes) {
         var snapshot = context.snapshot();
         var dependencies = includeFacts ? snapshot.versions() : new HashSet<Long>();
-        Map<String,String> facts = includeFacts ? snapshot.values().facts() : Map.of();
+        var facts = includeFacts ? snapshot.values().facts() : new TreeMap<String,String>();
+        for (var episode : episodes) {
+            var turn = episode.getTurn();
+            if (episode.getDistance() < 0.35) facts.putIfAbsent("episode:" + turn.getRunId(),
+                    turn.getQuestion() + "\n" + turn.getAnswer());
+        }
         var selected = new ArrayList<ConversationTurn>();
         int remaining = maxBytes;
         for (var item : context.validHistory()) {
@@ -41,7 +65,7 @@ public class DefaultMemoryPolicy {
             dependencies.addAll(item.dependencies());
         }
         Collections.reverse(selected);
-        return new ContextSlice(new Basis(snapshot.revision(), dependencies), facts,
+        return new Selection(new Basis(snapshot.revision(), dependencies), facts,
                 List.copyOf(selected), context.window().turns().size() - selected.size());
     }
 

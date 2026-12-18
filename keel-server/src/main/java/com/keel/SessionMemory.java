@@ -1,0 +1,71 @@
+package com.keel;
+
+import com.keel.GlobalErrors.BizException;
+import com.keel.ServiceAccess.Caller;
+import com.keel.client.MemoryAccess;
+import com.keel.hook.ExecutionContext;
+import com.keel.memory.MemoryData;
+import com.keel.memory.MemoryStore;
+import com.keel.protocol.*;
+import org.springframework.http.HttpStatus;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Component;
+import org.springframework.transaction.support.TransactionTemplate;
+
+import static com.keel.ServerlessRegistryService.computeScope;
+
+/** Local Hooks and authenticated SDK calls share the same data access rules. */
+@Component
+record SessionMemory(JdbcTemplate db, TransactionTemplate tx, ServerlessRegistryService registry,
+                     MemoryData data, MemoryStore store) implements MemoryAccess {
+    @Override public MemoryPage readMemory(ExecutionContext ctx, MemoryRead options) {
+        if (!ctx.equals(HookInvoker.CURRENT.get())) throw new GlobalErrors.ForbiddenException();
+        return data.read(new MemoryStore.Request(computeScope(ctx.getUserId(),ctx.getAgentId()),
+                ctx.getSessionId(),ctx.getRunId(),options.getQuery()),options);
+    }
+
+    MemoryPage read(Caller caller, ReadMemoryRequest request) {
+        var target = request.getTarget();
+        String agent = registry.requireActiveAgent(target.getAgentId(),caller).agentId();
+        requireSession(target.getSessionId(),target.getUserId(),agent,false);
+        var options = request.getOptions();
+        return data.read(new MemoryStore.Request(computeScope(target.getUserId(),agent),
+                target.getSessionId(),request.getRunId(),options.getQuery()),options);
+    }
+
+    MemoryPage change(Caller caller, ChangeFactRequest request) {
+        var target = request.getTarget();
+        String agent = registry.requireActiveAgent(target.getAgentId(),caller).agentId();
+        if (!request.hasExpectedRevision() || request.getExpectedRevision() < 0
+                || (!request.hasValue() && !request.getDelete())) throw new BizException("请指定版本和事实变更");
+        return tx.execute(status -> {
+            requireSession(target.getSessionId(),target.getUserId(),agent,true);
+            requireIdle(target.getSessionId());
+            var change = new MemoryStore.Change(request.getExpectedRevision(),request.getKey(),
+                    request.hasValue() ? request.getValue() : null);
+            var updated = store.change(computeScope(target.getUserId(),agent),change);
+            return MemoryPage.newBuilder().setRevision(updated.revision()).putAllFacts(updated.facts()).build();
+        });
+    }
+
+    void clear(Caller caller, ClearHistoryRequest request) {
+        String agent = registry.requireActiveAgent(request.getAgentId(),caller).agentId();
+        tx.executeWithoutResult(status -> {
+            requireSession(request.getSessionId(),request.getUserId(),agent,true);
+            requireIdle(request.getSessionId());
+            store.clearHistory(request.getSessionId());
+        });
+    }
+
+    // Admission and explicit writes take the same lock. Reads never wait on a running model.
+    void requireSession(String session, String user, String agent, boolean lock) {
+        String sql = "SELECT 1 FROM t_keel_session WHERE conversation_id=? AND user_id=? AND agent_id=?";
+        if (db.queryForList(sql + (lock ? " FOR UPDATE" : ""),session,user,agent).isEmpty())
+            throw new BizException(HttpStatus.NOT_FOUND,"A000404","对话不存在");
+    }
+
+    void requireIdle(String session) {
+        if (!db.queryForList("SELECT 1 FROM t_keel_run WHERE conversation_id=? AND status='RUNNING'",session).isEmpty())
+            throw new BizException(HttpStatus.CONFLICT,"A000409","本轮尚未结束");
+    }
+}

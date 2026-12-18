@@ -4,7 +4,8 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.keel.GlobalErrors.BizException;
-import com.keel.api.MemoryContextEngine.*;
+import com.keel.protocol.MemoryTurn;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DataAccessException;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -14,6 +15,7 @@ import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.*;
 
 @Component
@@ -22,6 +24,15 @@ public class MemoryStore {
         public Conflict() { super(HttpStatus.CONFLICT, "MEMORY_CONFLICT", "记忆版本或提案已变化，请刷新后重试"); }
     }
 
+    public record ConversationTurn(String question, String answer) {}
+    public record MemoryProposal(String key, String value) {}
+
+    public record Basis(long revision, Set<Long> dependencies) {
+        public Basis { dependencies = Set.copyOf(dependencies); }
+    }
+
+    public record Request(String scope, String session, String runId, String query) {}
+    public record Turn(String text, int inputBytes, int dropped, int toolCalls, MemoryProposal proposal) {}
     public record Memory(long revision, Map<String,String> facts) {}
     public record Change(Long expected, String key, String value) {}
     public record Confirmation(String conversation, String requestId) {}
@@ -31,8 +42,8 @@ public class MemoryStore {
                          String question, String answer, long revision, int inputBytes,
                          int dropped, int toolCalls, MemoryProposal proposal) {}
 
-    // Zero is reserved for a proposal which is valid only at the exact snapshot revision.
-    static final long PENDING = 0L;
+    // Explicit Hook reads and tentative proposals depend on the exact snapshot revision.
+    static final long EXACT_REVISION = 0L;
     record Fact(String value, long version) {}
     record Snapshot(long revision, Map<String,Fact> facts) {
         Memory values() {
@@ -53,14 +64,18 @@ public class MemoryStore {
         List<History> validHistory() {
             var live = snapshot.versions();
             return window.turns().stream().filter(turn -> turn.dependencies().stream().allMatch(
-                    v -> v == PENDING ? turn.revision() == snapshot.revision() : live.contains(v))).toList();
+                    v -> v == EXACT_REVISION ? turn.revision() == snapshot.revision() : live.contains(v))).toList();
         }
     }
 
     private final JdbcTemplate db;
     private final ObjectMapper json;
 
-    public MemoryStore(JdbcTemplate db, ObjectMapper json) {
+    private final long historyTtlMs;
+
+    public MemoryStore(JdbcTemplate db, ObjectMapper json, @Value("${keel.memory.history-ttl}") Duration ttl) {
+        if (ttl.isNegative()) throw new IllegalArgumentException("历史有效期不能为负数");
+        this.historyTtlMs = ttl.toMillis();
         this.db = db;
         this.json = json;
     }
@@ -148,6 +163,7 @@ public class MemoryStore {
             FROM t_keel_run r JOIN t_keel_session s ON s.conversation_id=r.conversation_id
             JOIN t_keel_context_turn c ON c.run_id=r.id
             WHERE r.conversation_id=? AND r.scope=? AND r.status='SUCCESS' AND c.generation>s.context_cutoff
+              AND (c.expires_at IS NULL OR c.expires_at>now())
             ORDER BY r.finished_at DESC,r.id DESC LIMIT ?
             """;
 
@@ -174,6 +190,50 @@ public class MemoryStore {
         return new Context(snapshot,new Window(snapshot.revision(),history),limit);
     }
 
+    record Page(Snapshot snapshot, List<MemoryTurn> history, long next) {}
+
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    Page page(Request request, int limit, long before) {
+        var snapshot = snapshot(request.scope());
+        if (limit == 0) return new Page(snapshot,List.of(),0);
+        var live = snapshot.versions();
+        live.add(EXACT_REVISION);
+        // Apply validity before pagination. The cursor is exclusive, newest first.
+        return db.query("""
+                SELECT c.generation,r.id,q.content,a.content
+                FROM t_keel_run r JOIN t_keel_context_turn c ON c.run_id=r.id
+                JOIN t_keel_session s ON s.conversation_id=r.conversation_id
+                JOIN t_keel_message q ON q.id=r.user_message_id
+                JOIN t_keel_message a ON a.id=r.assistant_message_id
+                WHERE r.scope=? AND r.conversation_id=? AND r.status='SUCCESS'
+                  AND c.generation>s.context_cutoff AND c.generation<?
+                  AND (c.expires_at IS NULL OR c.expires_at>now())
+                  AND c.dependencies <@ ?::bigint[] AND (c.revision=? OR NOT (0=ANY(c.dependencies)))
+                ORDER BY c.generation DESC LIMIT ?
+                """, rs -> {
+                    var turns = new ArrayList<MemoryTurn>();
+                    long cursor = 0;
+                    while (rs.next()) {
+                        if (turns.size() == limit) return new Page(snapshot,turns,cursor);
+                        cursor = rs.getLong(1);
+                        turns.add(MemoryTurn.newBuilder().setRunId(rs.getString(2))
+                                .setQuestion(rs.getString(3)).setAnswer(rs.getString(4)).build());
+                    }
+                    return new Page(snapshot,turns,0);
+                }, request.scope(),request.session(),before == 0 ? Long.MAX_VALUE : before,
+                live.toArray(Long[]::new),snapshot.revision(),limit+1);
+    }
+
+    // A Hook can bypass default recall and reuse any page. Record its dependency across JVMs.
+    void pin(Request request, long revision) {
+        if (db.update("""
+                UPDATE t_keel_run SET memory_revision=?
+                WHERE id=? AND scope=? AND conversation_id=? AND status='RUNNING'
+                  AND deadline_at>clock_timestamp() AND (memory_revision IS NULL OR memory_revision=?)
+                """,revision,request.runId(),request.scope(),request.session(),revision) != 1)
+            throw new Conflict();
+    }
+
     // Admission and clearing take the same session lock. Message and fact rows are untouched.
     @Transactional(propagation = Propagation.MANDATORY)
     public void clearHistory(String session) {
@@ -186,16 +246,22 @@ public class MemoryStore {
     }
 
     @Transactional(propagation = Propagation.MANDATORY)
-    History recordTurn(Request request, Basis basis, Answer answer, MemoryProposal proposal) {
+    History recordTurn(Request request, Basis basis, Turn answer) {
+        var proposal = answer.proposal();
         var dependencies = new HashSet<>(basis.dependencies());
-        if (proposal != null) dependencies.add(PENDING);
-        String runId = request.ids().getRunId();
-        db.update("""
-                INSERT INTO t_keel_context_turn(run_id,revision,dependencies,input_bytes,dropped,tool_calls,proposal)
-                VALUES(?,?,?,?,?,?,?::jsonb)
-                """, runId,basis.revision(),dependencies.toArray(Long[]::new),
-                answer.inputBytes(),answer.dropped(),answer.toolCalls(),proposal == null ? null : encode(proposal));
-        return new History(runId,new ConversationTurn(request.query(),answer.text()),basis.revision(),List.copyOf(dependencies));
+        if (proposal != null) dependencies.add(EXACT_REVISION);
+        // If a Hook observed an older snapshot, never promote the answer to a newer revision.
+        return db.queryForObject("""
+                INSERT INTO t_keel_context_turn(run_id,revision,dependencies,input_bytes,dropped,tool_calls,proposal,expires_at)
+                SELECT id,least(memory_revision,?::bigint),
+                       CASE WHEN memory_revision IS NULL THEN ?::bigint[] ELSE ARRAY[0]::bigint[] END,
+                       ?,?,?,?::jsonb,clock_timestamp() + nullif(?::bigint,0) * interval '1 millisecond'
+                FROM t_keel_run WHERE id=?
+                RETURNING revision,dependencies
+                """, (rs,i) -> new History(request.runId(),new ConversationTurn(request.query(),answer.text()),
+                        rs.getLong(1),Arrays.asList((Long[])rs.getArray(2).getArray())),
+                basis.revision(),dependencies.toArray(Long[]::new),answer.inputBytes(),answer.dropped(),
+                answer.toolCalls(),proposal == null ? null : encode(proposal),historyTtlMs,request.runId());
     }
 
     public List<ScopeSummaryRow> listScopes(int limit) {

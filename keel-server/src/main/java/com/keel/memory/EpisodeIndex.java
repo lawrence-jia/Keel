@@ -1,8 +1,9 @@
 package com.keel.memory;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.keel.api.MemoryContextEngine.Request;
 import com.keel.memory.MemoryStore.*;
+import com.keel.protocol.Episode;
+import com.keel.protocol.MemoryTurn;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -55,16 +56,16 @@ final class EpisodeIndex {
                 JOIN t_keel_session s ON s.conversation_id=r.conversation_id
                 LEFT JOIN t_keel_memory m ON m.scope=r.scope
                 WHERE r.id=? AND r.status='SUCCESS' AND c.generation>s.context_cutoff
+                  AND (c.expires_at IS NULL OR c.expires_at>now())
                   AND c.revision=coalesce(m.head,0) AND c.revision=? AND NOT (0=ANY(c.dependencies))
                 ON CONFLICT (run_id) DO NOTHING
                 """,model,vector,turn.runId(),turn.revision());
     }
 
-    Map<String,String> find(Request request, Snapshot snapshot) throws IOException, InterruptedException {
+    List<Episode> find(Request request, Snapshot snapshot, int limit) throws IOException, InterruptedException {
         var vector = embed(request.query());
-        var matches = new LinkedHashMap<String,String>();
-        db.query("""
-                SELECT r.id,left(q.content,300),left(a.content,300)
+        return db.query("""
+                SELECT r.id,left(q.content,300),left(a.content,300),e.embedding <=> ?::vector AS distance
                 FROM t_keel_run r JOIN t_keel_context_turn c ON c.run_id=r.id
                 JOIN t_keel_episode e ON e.run_id=c.run_id AND e.generation=c.generation
                 JOIN t_keel_session s ON s.conversation_id=r.conversation_id
@@ -72,13 +73,12 @@ final class EpisodeIndex {
                 JOIN t_keel_message a ON a.id=r.assistant_message_id
                 LEFT JOIN t_keel_memory m ON m.scope=r.scope
                 WHERE r.scope=? AND r.conversation_id<>? AND r.status='SUCCESS' AND c.generation>s.context_cutoff
+                  AND (c.expires_at IS NULL OR c.expires_at>now())
                   AND coalesce(m.head,0)=? AND c.dependencies <@ ?::bigint[] AND e.model=?
-                  AND (e.embedding <=> ?::vector) < 0.35
-                ORDER BY e.embedding <=> ?::vector,c.generation DESC LIMIT 3
-                """, rs -> {
-                    matches.put("episode:" + rs.getString(1),rs.getString(2) + "\n" + rs.getString(3));
-                }, request.scope(),request.ids().getSessionId(),snapshot.revision(),
-                snapshot.versions().toArray(Long[]::new),model,vector,vector);
-        return matches;
+                ORDER BY distance,c.generation DESC LIMIT ?
+                """, (rs,i) -> Episode.newBuilder().setTurn(MemoryTurn.newBuilder().setRunId(rs.getString(1))
+                        .setQuestion(rs.getString(2)).setAnswer(rs.getString(3))).setDistance(rs.getDouble(4)).build(),
+                vector,request.scope(),request.session(),snapshot.revision(),
+                snapshot.versions().toArray(Long[]::new),model,limit);
     }
 }

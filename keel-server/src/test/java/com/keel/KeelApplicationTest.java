@@ -1,7 +1,10 @@
 package com.keel;
 
+import com.keel.memory.DefaultMemoryPolicy;
 import com.keel.memory.MemoryStore;
 import com.keel.client.*;
+import com.keel.protocol.MemoryRead;
+import com.keel.protocol.MemoryTurn;
 import com.keel.protocol.RunStatus;
 import com.keel.hook.*;
 import com.keel.runtime.HookContract;
@@ -195,10 +198,10 @@ class KeelApplicationTest {
         return "http://127.0.0.1:" + port;
     }
 
-    @Autowired com.keel.memory.DefaultMemoryPolicy policy;
+    @Autowired DefaultMemoryPolicy policy;
 
-    private MemoryContextEngine.ContextSlice history(String scope, String session, int budget, int limit, boolean facts) {
-        return policy.select(memory.loadContext(scope,session,limit,null),budget,facts);
+    private DefaultMemoryPolicy.Selection history(String scope, String session, int budget, int limit, boolean facts) {
+        return policy.select(memory.loadContext(scope,session,limit,null),budget,facts,List.of());
     }
 
     @Test void deletingOrReplacingAFactInvalidatesOnlyDependentTurns() throws Exception {
@@ -215,8 +218,8 @@ class KeelApplicationTest {
         assertEquals(2,history(scope,a,1000,6,true).history().size());
         memory.change(scope,new MemoryStore.Change(2L,"budget","50"));
         var slice = history(scope,a,1000,6,true);
-        assertEquals(Map.of("budget","50","locale","CN"),slice.confirmedFacts());
-        assertEquals(List.of("prior A"),slice.history().stream().map(MemoryContextEngine.ConversationTurn::question).toList());
+        assertEquals(Map.of("budget","50","locale","CN"),slice.facts());
+        assertEquals(List.of("prior A"),slice.history().stream().map(MemoryStore.ConversationTurn::question).toList());
         assertEquals(1,slice.dropped());
         assertTrue(history("other",a,1000,6,true).history().isEmpty());
         assertEquals(2,history(scope,a,20,6,true).dropped());
@@ -378,7 +381,7 @@ class KeelApplicationTest {
             var hit = memory.loadContext(scope,sid,6,cached);
             assertSame(cached,hit.window());
             assertEquals(List.of("turn-1","turn-2","turn-3","turn-4","turn-5","turn-6"),
-                    policy.select(hit,10000,true).history().stream().map(MemoryContextEngine.ConversationTurn::question).toList());
+                    policy.select(hit,10000,true,List.of()).history().stream().map(MemoryStore.ConversationTurn::question).toList());
             memory.change(scope,new MemoryStore.Change(0L,"unit","kg"));
             var edited = memory.loadContext(scope,sid,6,cached);
             assertNotSame(cached,edited.window());
@@ -387,7 +390,7 @@ class KeelApplicationTest {
             assertNotSame(edited.window(),latest.window());
             client.clearHistory("u-admin",id,sid);
             var cleared = memory.loadContext(scope,sid,6,latest.window());
-            assertTrue(policy.select(cleared,10000,true).history().isEmpty());
+            assertTrue(policy.select(cleared,10000,true,List.of()).history().isEmpty());
         }
     }
 
@@ -413,7 +416,7 @@ class KeelApplicationTest {
             var messages = observedLlmInputs.get(2).toString();
             assertTrue(messages.contains("French"));
             assertFalse(messages.contains("before-reset"));
-            assertEquals(List.of(new MemoryContextEngine.ConversationTurn("after-reset","默认回答")),
+            assertEquals(List.of(new MemoryStore.ConversationTurn("after-reset","默认回答")),
                     history(scope,a,1000,6,true).history());
         }
     }
@@ -845,6 +848,146 @@ class KeelApplicationTest {
     }
 
     @Autowired KeelHooks local;
+    @Autowired MemoryAccess localMemory;
+
+    @Test void localMemoryAccessIsBoundToTheActiveHook() throws Exception {
+        String id = "agt_local";
+        jdbc.update("INSERT INTO t_keel_agent(agent_id,name,department_id) VALUES(?,'local','one')",id);
+        publish(Map.of("agentId",id,"localHooks",true));
+        String sid = session(id);
+        try (var client = KeelClient.local(rpc.getPort(),"service-one")) {
+            client.putFact("u-admin",id,sid,0,"language","French");
+            behavior = req -> {
+                var ctx = req.getContext();
+                assertThrows(GlobalErrors.ForbiddenException.class, () ->
+                        localMemory.readMemory(ctx.toBuilder().setUserId("other").build()));
+                return answer(localMemory.readMemory(ctx).getFactsOrThrow("language"));
+            };
+            assertEquals("French via SPI",client.ask("u-admin",id,sid,"language?"));
+            var ctx = callbacks.get(0).getContext();
+            assertThrows(GlobalErrors.ForbiddenException.class, () -> localMemory.readMemory(ctx));
+        }
+    }
+
+    @Test void remoteHookReadsMemoryAndPinsDependenciesEvenWhenSkippingDefaultRecall() throws Exception {
+        String id = create();
+        publish(remote(id,"beforeRecall","beforeLLM"));
+        String sid = session(id), other = session(id);
+        try (var client = KeelClient.local(rpc.getPort(),"service-one")) {
+            client.putFact("u-admin",id,sid,0,"language","French");
+            MemoryAccess access = client;
+            behavior = req -> {
+                if (req.hasBeforeLlm()) return answer("personalized");
+                var ctx = req.getContext();
+                assertThrows(StatusRuntimeException.class, () ->
+                        access.readMemory(ctx.toBuilder().setSessionId(other).build()));
+                var page = access.readMemory(ctx);
+                var busy = assertThrows(StatusRuntimeException.class, () ->
+                        client.putFact("u-admin",id,sid,page.getRevision(),"language","Italian"));
+                assertEquals(io.grpc.Status.Code.ALREADY_EXISTS,busy.getStatus().getCode());
+                return HookReply.newBuilder().setAction(SKIP).setFacts(Facts.newBuilder()
+                        .putValues("custom",page.getFactsOrThrow("language"))).build();
+            };
+            assertEquals("personalized",client.ask("u-admin",id,sid,"question"));
+            var input = callbacks.get(1).getBeforeLlm().toString();
+            assertTrue(input.contains("French") && input.contains("custom"));
+            assertFalse(input.contains("language"));
+            var expired = callbacks.get(0).getContext();
+            assertThrows(StatusRuntimeException.class, () -> access.readMemory(expired));
+            var options = MemoryRead.newBuilder().setHistoryLimit(5).build();
+            assertEquals(1,client.readMemory("u-admin",id,sid,options).getHistoryCount());
+            client.deleteFact("u-admin",id,other,1,"language");
+            assertEquals(0,client.readMemory("u-admin",id,sid,options).getHistoryCount());
+            assertEquals(2,registry.getSessionTrace(sid).messages().size());
+        }
+    }
+
+    @Test void aHookReadCannotRestoreAFactDeletedBeforeDefaultRecall() throws Exception {
+        String id = create();
+        publish(remote(id,"beforeRecall"));
+        String sid = session(id), editor = session(id);
+        try (var client = KeelClient.local(rpc.getPort(),"service-one")) {
+            client.putFact("u-admin",id,sid,0,"unit","old");
+            behavior = req -> {
+                var ctx = req.getContext();
+                var first = client.readMemory(ctx);
+                client.deleteFact(ctx.getUserId(),id,editor,first.getRevision(),"unit");
+                var stale = assertThrows(StatusRuntimeException.class, () -> client.readMemory(ctx));
+                assertEquals(io.grpc.Status.Code.ABORTED,stale.getStatus().getCode());
+                return HookReply.newBuilder().setAction(SKIP)
+                        .setFacts(Facts.newBuilder().putAllValues(first.getFactsMap())).build();
+            };
+            client.ask("u-admin",id,sid,"old query");
+            var page = client.readMemory("u-admin",id,sid,MemoryRead.newBuilder().setHistoryLimit(10).build());
+            assertTrue(page.getFactsMap().isEmpty());
+            assertTrue(page.getHistoryList().isEmpty());
+            behavior = req -> pass();
+            client.ask("u-admin",id,sid,"next");
+            assertFalse(observedLlmInputs.get(1).toString().contains("old query"));
+        }
+    }
+
+    @Test void expiredTurnsAreExcludedFromRecallButRetainTranscriptAndReplay() throws Exception {
+        String id = create();
+        publish(Map.of("agentId",id,"config",Map.of("model","default")));
+        String sid = session(id), scope = ServerlessRegistryService.computeScope("u-admin",id);
+        try (var client = KeelClient.local(rpc.getPort(),"service-one")) {
+            client.putFact("u-admin",id,sid,0,"unit","km");
+            var old = client.execute("u-admin",id,sid,"past","rid");
+            var cache = memory.loadContext(scope,sid,6,null).window();
+            assertEquals(1,jdbc.update("""
+                    UPDATE t_keel_context_turn SET expires_at=now()-interval '1 minute'
+                    WHERE run_id=? AND expires_at IS NULL
+                    """,old.getRunId()));
+            var fresh = memory.loadContext(scope,sid,6,cache);
+            assertTrue(policy.select(fresh,10000,true,List.of()).history().isEmpty());
+            var page = client.readMemory("u-admin",id,sid,MemoryRead.newBuilder().setHistoryLimit(10).build());
+            assertEquals("km",page.getFactsOrThrow("unit"));
+            assertEquals(0,page.getHistoryCount());
+            assertEquals(old.getRunId(),client.execute("u-admin",id,sid,"past","rid").getRunId());
+            assertEquals(2,registry.getSessionTrace(sid).messages().size());
+        }
+    }
+
+    @Test void sdkMemoryCrudAndPaginationRespectSessionScopeVersionsAndCutoffs() throws Exception {
+        String id = create(), other = create();
+        for (String agent : List.of(id,other)) publish(Map.of("agentId",agent,"config",Map.of("model","default")));
+        String sid = session(id), otherSession = session(id);
+        jdbc.update("INSERT INTO t_keel_service_access VALUES('two',?,false)",ServiceAccess.hash("service-two"));
+        try (var client = KeelClient.local(rpc.getPort(),"service-one");
+             var denied = KeelClient.local(rpc.getPort(),"service-two")) {
+            var options = MemoryRead.newBuilder().setHistoryLimit(2).build();
+            assertThrows(StatusRuntimeException.class, () -> denied.readMemory("u-admin",id,sid,options));
+            assertThrows(StatusRuntimeException.class, () -> denied.putFact("u-admin",id,sid,0,"k","v"));
+            assertThrows(StatusRuntimeException.class, () -> client.readMemory("stranger",id,sid,options));
+            assertThrows(StatusRuntimeException.class, () -> client.putFact("u-admin",other,sid,0,"k","v"));
+            assertThrows(StatusRuntimeException.class, () -> client.readMemory("u-admin",id,sid,
+                    options.toBuilder().setHistoryLimit(21).build()));
+            assertEquals(0,client.readMemory("u-admin",id,sid,options).getRevision());
+            for (int i=1;i<=3;i++) client.ask("u-admin",id,sid,"turn-"+i);
+            var first = client.readMemory("u-admin",id,sid,options);
+            assertEquals(List.of("turn-3","turn-2"),first.getHistoryList().stream().map(MemoryTurn::getQuestion).toList());
+            assertTrue(first.getNextBefore() > 0);
+            client.ask("u-admin",id,sid,"newer");
+            var last = client.readMemory("u-admin",id,sid,options.toBuilder().setBefore(first.getNextBefore()).build());
+            assertEquals(List.of("turn-1"),last.getHistoryList().stream().map(MemoryTurn::getQuestion).toList());
+            assertEquals(0,last.getNextBefore());
+            var saved = client.putFact("u-admin",id,sid,first.getRevision(),"unit","km");
+            assertEquals(1,saved.getRevision());
+            var stale = assertThrows(StatusRuntimeException.class, () ->
+                    client.deleteFact("u-admin",id,sid,0,"unit"));
+            assertEquals(io.grpc.Status.Code.ABORTED,stale.getStatus().getCode());
+            assertEquals("km",client.readMemory("u-admin",id,otherSession,options).getFactsOrThrow("unit"));
+            assertTrue(client.readMemory("other",id,client.createSession("other",id),options).getFactsMap().isEmpty());
+            client.ask("u-admin",id,sid,"dependent");
+            client.putFact("u-admin",id,sid,1,"unit","m");
+            assertEquals("newer",client.readMemory("u-admin",id,sid,options).getHistory(0).getQuestion());
+            client.clearHistory("u-admin",id,sid);
+            var cleared = client.readMemory("u-admin",id,sid,options);
+            assertEquals(0,cleared.getHistoryCount());
+            assertTrue(client.deleteFact("u-admin",id,sid,cleared.getRevision(),"unit").getFactsMap().isEmpty());
+        }
+    }
 
     @Test void springAndJavaSpiShareTheSameAgentScopedIndex() throws Exception {
         String id = "agt_local";
@@ -1220,7 +1363,7 @@ class KeelApplicationTest {
         assertEquals(List.of("beforeRecall","beforeMemoryWrite","beforeRecall","afterRecall","beforeMemoryWrite"),
                 callbacks.stream().map(HookContract::name).toList());
         memory.change(scope,new MemoryStore.Change(1L,"language",null));
-        assertEquals(List.of(new MemoryContextEngine.ConversationTurn("first","early")),
+        assertEquals(List.of(new MemoryStore.ConversationTurn("first","early")),
                 history(scope,sid,1000,6,true).history());
         behavior = req -> req.hasBeforeMemoryWrite() ? HookReply.newBuilder().setAction(MODIFY)
                 .setProposal(Proposal.newBuilder().setKey("currency").setValue("USD")).build() : pass();

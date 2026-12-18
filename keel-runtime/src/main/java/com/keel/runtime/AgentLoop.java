@@ -2,7 +2,6 @@ package com.keel.runtime;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.keel.api.*;
-import com.keel.api.MemoryContextEngine.Answer;
 import com.keel.hook.*;
 import java.util.*;
 
@@ -10,16 +9,13 @@ import static com.keel.hook.Action.*;
 
 /** One instance per run. Only the loop advances the step or commits a tool result. */
 public final class AgentLoop {
+    public record Answer(String text, int inputBytes, int dropped, int toolCalls, Proposal proposal) {}
     public record Recall(List<AgentMessage> history, Map<String,String> facts, int dropped) {}
     public record Inference(ModelResult model, int bytes, int dropped) {}
     public interface Services {
         HookReply invoke(HookRequest input, int step) throws Exception;
-        default HookReply invokeOrTerminate(HookRequest input, int step) throws Exception {
-            var reply = invoke(input,step);
-            if (reply.getAction() == TERMINATE) throw new Terminate(reply.getAnswer());
-            return reply;
-        }
-        Recall recall() throws Exception;
+        Recall recall(boolean includeFacts);
+        Proposal proposal();
         Inference infer(List<AgentMessage> messages, List<ToolDescriptor> tools) throws Exception;
         void modelFinished(ModelResult result, boolean custom);
         void authorize(Call call, String originalName) throws Exception;
@@ -59,7 +55,15 @@ public final class AgentLoop {
         }
         answer = finalizeAnswer(answer);
         if (answer.isBlank() || answer.length() > 16000) throw new IllegalArgumentException("最终回答无效");
-        return new Answer(answer, step, bytes, dropped, calls);
+        var proposal = services.proposal();
+        if (hooks.contains("beforeMemoryWrite")) {
+            var write = MemoryWrite.newBuilder().setQuery(query).setAnswer(answer);
+            if (proposal != null) write.setProposal(proposal);
+            var reply = hook(HookRequest.newBuilder().setBeforeMemoryWrite(write));
+            if (reply.getDiscardProposal()) proposal = null;
+            if (reply.hasProposal()) proposal = reply.getProposal();
+        }
+        return new Answer(answer, bytes, dropped, calls, proposal);
     }
 
     private String finalizeAnswer(String answer) throws Exception {
@@ -71,12 +75,16 @@ public final class AgentLoop {
     private void initialize() throws Exception {
         var question = Question.newBuilder().setQuery(query);
         var start = hook(HookRequest.newBuilder().setOnRunStart(question));
-        var recall = services.recall();
+        var before = hook(HookRequest.newBuilder().setBeforeRecall(question));
+        var recall = services.recall(!before.hasFacts());
+        var facts = before.hasFacts() ? before.getFacts() : Facts.newBuilder().putAllValues(recall.facts()).build();
+        var after = hook(HookRequest.newBuilder().setAfterRecall(facts));
+        if (after.hasFacts()) facts = after.getFacts();
         dropped = recall.dropped();
         messages.addAll(recall.history());
         if (start.hasInstruction()) messages.add(AgentMessage.system(start.getInstruction()));
-        if (!recall.facts().isEmpty())
-            messages.add(AgentMessage.system("[长期记忆]\n" + json.writeValueAsString(recall.facts())));
+        if (facts.getValuesCount() > 0)
+            messages.add(AgentMessage.system("[长期记忆]\n" + json.writeValueAsString(facts.getValuesMap())));
         messages.add(AgentMessage.user(query));
     }
 
@@ -151,7 +159,9 @@ public final class AgentLoop {
         context.remainingMs();
         var input = builder.build();
         if (!hooks.contains(HookContract.name(input))) return PASS;
-        return services.invokeOrTerminate(input, step);
+        var reply = services.invoke(input, step);
+        if (reply.getAction() == TERMINATE) throw new Terminate(reply.getAnswer());
+        return reply;
     }
 
     private static final class Terminate extends Exception {

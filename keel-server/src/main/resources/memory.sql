@@ -20,6 +20,9 @@ CREATE TABLE IF NOT EXISTS t_keel_context_turn (
     proposal jsonb
 );
 
+-- Expiry removes a source from recall, preserving the transcript and replay.
+ALTER TABLE t_keel_context_turn ADD COLUMN IF NOT EXISTS expires_at timestamptz;
+
 CREATE INDEX IF NOT EXISTS idx_keel_context_recent ON t_keel_context_turn(generation DESC);
 CREATE INDEX IF NOT EXISTS idx_keel_pending ON t_keel_context_turn(revision, generation DESC)
     WHERE proposal IS NOT NULL;

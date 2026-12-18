@@ -17,10 +17,12 @@ final class QueryServer extends KeelGrpc.KeelImplBase implements ServerIntercept
     private static final Context.Key<ServiceAccess.Caller> CALLER = Context.key("caller");
     private static final Context.Key<String> REQUEST = Context.key("request");
     private final AgentStreamService streams;
+    private final SessionMemory memory;
     private final ServiceAccess access;
     private final ObjectMapper json;
 
-    QueryServer(AgentStreamService streams, ServiceAccess access, ObjectMapper json) {
+    QueryServer(AgentStreamService streams, SessionMemory memory, ServiceAccess access, ObjectMapper json) {
+        this.memory = memory;
         this.streams = streams;
         this.access = access;
         this.json = json;
@@ -53,34 +55,40 @@ final class QueryServer extends KeelGrpc.KeelImplBase implements ServerIntercept
         }
     }
 
-    @Override public void createSession(CreateSessionRequest req, StreamObserver<CreateSessionReply> output) {
+    private static <T> void respond(StreamObserver<T> output, java.util.function.Supplier<T> action) {
         try {
-            String id = streams.createSession(CALLER.get(), req.getUserId(), req.getAgentId());
-            output.onNext(CreateSessionReply.newBuilder().setSessionId(id).build());
+            output.onNext(action.get());
             output.onCompleted();
         } catch (RuntimeException e) {
-            reject(output, e);
+            reject(output,e);
         }
+    }
+
+    @Override public void createSession(CreateSessionRequest req, StreamObserver<CreateSessionReply> output) {
+        respond(output, () -> CreateSessionReply.newBuilder().setSessionId(
+                streams.createSession(CALLER.get(),req.getUserId(),req.getAgentId())).build());
+    }
+
+    @Override public void readMemory(ReadMemoryRequest req, StreamObserver<MemoryPage> output) {
+        respond(output, () -> memory.read(CALLER.get(),req));
+    }
+
+    @Override public void changeFact(ChangeFactRequest req, StreamObserver<MemoryPage> output) {
+        respond(output, () -> memory.change(CALLER.get(),req));
     }
 
     @Override public void clearHistory(ClearHistoryRequest req, StreamObserver<ClearHistoryReply> output) {
-        try {
-            streams.clearHistory(CALLER.get(),req.getUserId(),req.getAgentId(),req.getSessionId());
-            output.onNext(ClearHistoryReply.getDefaultInstance());
-            output.onCompleted();
-        } catch (RuntimeException e) {
-            reject(output,e);
-        }
+        respond(output, () -> {
+            memory.clear(CALLER.get(),req);
+            return ClearHistoryReply.getDefaultInstance();
+        });
     }
 
     @Override public void cancel(CancelRequest req, StreamObserver<CancelReply> output) {
-        try {
+        respond(output, () -> {
             streams.stop(CALLER.get(),req.getRunId());
-            output.onNext(CancelReply.getDefaultInstance());
-            output.onCompleted();
-        } catch (RuntimeException e) {
-            reject(output,e);
-        }
+            return CancelReply.getDefaultInstance();
+        });
     }
 
     @Override public void query(QueryRequest req, StreamObserver<QueryEvent> output) {
@@ -121,12 +129,13 @@ final class QueryServer extends KeelGrpc.KeelImplBase implements ServerIntercept
             Status status = switch (e.status().value()) {
                 case 403 -> Status.PERMISSION_DENIED;
                 case 404 -> Status.NOT_FOUND;
-                case 409 -> Status.ALREADY_EXISTS;
+                case 409 -> "MEMORY_CONFLICT".equals(e.code()) ? Status.ABORTED : Status.ALREADY_EXISTS;
                 case 429 -> Status.RESOURCE_EXHAUSTED;
                 case 503 -> Status.UNAVAILABLE;
                 default -> Status.INVALID_ARGUMENT;
             };
             output.onError(status.withDescription(e.getMessage()).asRuntimeException());
-        } else output.onError(Status.INTERNAL.asRuntimeException());
+        } else if (err instanceof IllegalArgumentException) output.onError(Status.INVALID_ARGUMENT.asRuntimeException());
+        else output.onError(Status.INTERNAL.asRuntimeException());
     }
 }

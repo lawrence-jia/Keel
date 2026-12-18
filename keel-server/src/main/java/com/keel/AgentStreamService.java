@@ -4,7 +4,6 @@ import com.keel.GlobalErrors.BizException;
 import com.keel.HostedAgentExecutionEngine.HostedExecutionResult;
 import com.keel.ServerlessRegistryService.AgentRecord;
 import com.keel.ServiceAccess.Caller;
-import com.keel.memory.MemoryStore;
 import com.keel.protocol.RunResult;
 import com.keel.protocol.RunStatus;
 import org.springframework.beans.factory.annotation.Value;
@@ -90,13 +89,13 @@ public class AgentStreamService {
     private final HostedAgentExecutionEngine engine;
     private final ServerlessRegistryService registry;
     private final Telemetry telemetry;
-    private final MemoryStore memory;
+    private final SessionMemory memory;
     private final ThreadPoolExecutor executor;
     private final long deadlineMs;
     // Only for cancelling in-flight work. No session state or routing depends on this map.
     private final ConcurrentMap<String,Run> active = new ConcurrentHashMap<>();
 
-    AgentStreamService(JdbcTemplate db, TransactionTemplate tx, HostedAgentExecutionEngine engine, MemoryStore memory,
+    AgentStreamService(JdbcTemplate db, TransactionTemplate tx, HostedAgentExecutionEngine engine, SessionMemory memory,
                        ThreadPoolExecutor executor, ServerlessRegistryService registry, Telemetry telemetry,
                        @Value("${keel.deadline-ms:45000}") long deadlineMs) {
         this.memory = memory;
@@ -158,30 +157,10 @@ public class AgentStreamService {
         return new BizException(HttpStatus.CONFLICT,"A000409","请求标识已使用或本轮尚未结束");
     }
 
-    void clearHistory(Caller caller, String userId, String agentId, String sessionId) {
-        var agent = registry.requireActiveAgent(agentId,caller);
-        tx.executeWithoutResult(status -> {
-            lockSession(sessionId,userId,agent.agentId());
-            requireIdle(sessionId);
-            memory.clearHistory(sessionId);
-        });
-    }
-
-    private void lockSession(String session, String user, String agent) {
-        if (db.queryForList("""
-                SELECT 1 FROM t_keel_session WHERE conversation_id=? AND user_id=? AND agent_id=? FOR UPDATE
-                """,session,user,agent).isEmpty()) throw new BizException(HttpStatus.NOT_FOUND,"A000404","对话不存在");
-    }
-
-    private void requireIdle(String session) {
-        if (!db.queryForList("SELECT 1 FROM t_keel_run WHERE conversation_id=? AND status='RUNNING'",session).isEmpty())
-            throw conflict();
-    }
-
     private Map<String,Object> begin(Run run) {
         var q = run.input;
         String sid = q.sessionId();
-        lockSession(sid,q.userId(),q.agentId());
+        memory.requireSession(sid,q.userId(),q.agentId(),true);
         String scope = ServerlessRegistryService.computeScope(q.userId(),q.agentId());
         String fingerprint = ServiceAccess.hash(scope + "\n" + sid + "\n" + q.question());
         var rows = db.queryForList("""
@@ -194,7 +173,7 @@ public class AgentStreamService {
             if (!fingerprint.equals(row.get("request_fingerprint")) || "RUNNING".equals(row.get("status"))) throw conflict();
             return row;
         }
-        requireIdle(sid);
+        memory.requireIdle(sid);
         db.update("""
                 UPDATE t_keel_session SET title=CASE WHEN title='' THEN left(?,60) ELSE title END,
                 last_time=now(),update_time=now() WHERE conversation_id=?
