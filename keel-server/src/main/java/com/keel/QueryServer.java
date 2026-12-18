@@ -77,6 +77,10 @@ final class QueryServer extends KeelGrpc.KeelImplBase implements ServerIntercept
         respond(output, () -> memory.change(CALLER.get(),req));
     }
 
+    @Override public void changeItem(ChangeItemRequest req, StreamObserver<MemoryPage> output) {
+        respond(output, () -> memory.change(CALLER.get(),req));
+    }
+
     @Override public void clearHistory(ClearHistoryRequest req, StreamObserver<ClearHistoryReply> output) {
         respond(output, () -> {
             memory.clear(CALLER.get(),req);

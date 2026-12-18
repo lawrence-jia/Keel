@@ -9,7 +9,7 @@ import static com.keel.hook.Action.*;
 
 /** One instance per run. Only the loop advances the step or commits a tool result. */
 public final class AgentLoop {
-    public record Answer(String text, int inputBytes, int dropped, int toolCalls, Proposal proposal) {}
+    public record Answer(String text, int inputBytes, int dropped, int toolCalls, Proposal proposal, List<Observation> exchanges) {}
     public record Recall(List<AgentMessage> history, Map<String,String> facts, int dropped) {}
     public record Inference(ModelResult model, int bytes, int dropped) {}
     public interface Services {
@@ -29,9 +29,11 @@ public final class AgentLoop {
     private final ObjectMapper json;
     private final List<ToolDescriptor> tools;
     private final Set<String> hooks;
+    private final List<Tool> hookTools;
     private final String query;
     private final RunContext context;
     private final List<AgentMessage> messages = new ArrayList<>();
+    private final List<Observation> exchanges = new ArrayList<>();
     private int step, calls, bytes, dropped;
     private final Set<String> toolCallIds = new HashSet<>();
 
@@ -41,6 +43,9 @@ public final class AgentLoop {
         this.json = json;
         this.tools = List.copyOf(tools);
         this.hooks = Set.copyOf(hooks);
+        this.hookTools = hooks.contains("beforeLLM") ? tools.stream()
+                .map(t -> Tool.newBuilder().setName(t.name()).setDescription(t.description())
+                        .setSchemaJson(t.parametersJsonSchema()).build()).toList() : List.of();
         this.query = query;
         this.context = context;
     }
@@ -63,7 +68,7 @@ public final class AgentLoop {
             if (reply.getDiscardProposal()) proposal = null;
             if (reply.hasProposal()) proposal = reply.getProposal();
         }
-        return new Answer(answer, bytes, dropped, calls, proposal);
+        return new Answer(answer, bytes, dropped, calls, proposal, List.copyOf(exchanges));
     }
 
     private String finalizeAnswer(String answer) throws Exception {
@@ -106,10 +111,7 @@ public final class AgentLoop {
         HookReply before = PASS;
         int customBytes = 0;
         if (hooks.contains("beforeLLM")) {
-            var input = ModelInput.newBuilder().setMessages(Chat.encode(prepared));
-            for (var t : tools) input.addTools(Tool.newBuilder().setName(t.name())
-                    .setDescription(t.description()).setSchemaJson(t.parametersJsonSchema()));
-            var modelInput = input.build();
+            var modelInput = ModelInput.newBuilder().setMessages(Chat.encode(prepared)).addAllTools(hookTools).build();
             customBytes = modelInput.getSerializedSize();
             before = hook(HookRequest.newBuilder().setBeforeLlm(modelInput));
         }
@@ -143,8 +145,9 @@ public final class AgentLoop {
             calls++;
             var response = hook(HookRequest.newBuilder().setAfterTool(Observation.newBuilder()
                     .setCall(call).setContent(observation)));
-            messages.add(AgentMessage.toolResult(call.getId(), call.getName(),
-                    response.hasToolResult() ? response.getToolResult() : observation));
+            String content = response.hasToolResult() ? response.getToolResult() : observation;
+            exchanges.add(Observation.newBuilder().setCall(call).setContent(content).build());
+            messages.add(AgentMessage.toolResult(call.getId(), call.getName(), content));
         }
         return null;
     }

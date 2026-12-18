@@ -7,9 +7,12 @@ import com.keel.protocol.MemoryRead;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Component;
-import org.springframework.transaction.support.TransactionSynchronization;
-import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.event.TransactionalEventListener;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.util.List;
 import java.util.Optional;
@@ -20,17 +23,30 @@ import java.util.concurrent.*;
 @Component
 public class MemoryData {
     private static final Logger log = LoggerFactory.getLogger(MemoryData.class);
-    private final MemoryStore store;
+    private final ShortTermStore store;
+    private final LongTermStore items;
+    private final IndexStore index;
+    private final TransactionTemplate reads;
     private final Optional<HistoryCache> cache;
-    private final Optional<EpisodeIndex> episodes;
+    private final Optional<VectorIndex> episodes;
+    private final Optional<VectorIndex> itemVectors;
+    private final ApplicationEventPublisher events;
     private final ThreadPoolExecutor workers = new ThreadPoolExecutor(1,2,30,TimeUnit.SECONDS,
             new ArrayBlockingQueue<>(128), task -> new Thread(task,"keel-memory"),
             (task,pool) -> log.warn("Memory update skipped, queue full or closing"));
 
-    MemoryData(MemoryStore store, Optional<HistoryCache> cache, Optional<EpisodeIndex> episodes) {
+    MemoryData(ShortTermStore store, LongTermStore items, IndexStore index, PlatformTransactionManager tx,
+               Optional<HistoryCache> cache, Optional<VectorIndex> vectors, ApplicationEventPublisher events) {
         this.store = store;
+        this.items = items;
+        this.index = index;
+        this.reads = new TransactionTemplate(tx);
+        reads.setReadOnly(true);
+        reads.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
         this.cache = cache;
-        this.episodes = episodes;
+        this.episodes = vectors.filter(v -> v.episodes);
+        this.itemVectors = vectors.filter(v -> v.items);
+        this.events = events;
     }
 
     @PreDestroy void close() { workers.shutdownNow(); }
@@ -41,7 +57,7 @@ public class MemoryData {
     }
 
     public Basis emptyBasis(Request request) {
-        return new Basis(store.memory(request.scope()).revision(), Set.of());
+        return new Basis(items.snapshot(request.scope()).revision(), Set.of());
     }
 
     public MemoryPage read(Request request, MemoryRead options) {
@@ -49,34 +65,52 @@ public class MemoryData {
         if (limit < 0 || limit > 20 || options.getBefore() < 0 || topK < 0 || topK > 10
                 || request.query().length() > 4000 || (topK > 0 && request.query().isBlank()))
             throw new IllegalArgumentException("记忆查询参数无效");
-        var page = store.page(request,limit,options.getBefore());
-        var snapshot = page.snapshot();
+        var result = MemoryPage.newBuilder();
+        var query = options.getItems();
+        if (options.hasItems()) index.validate(query);
+        var snapshot = reads.execute(status -> {
+            var current = items.snapshot(request.scope());
+            result.setRevision(current.revision()).putAllFacts(current.values().facts());
+            if (limit > 0) store.history(request,current,limit,options.getBefore(),result);
+            if (options.hasItems() && !query.hasSemantic()) index.lookup(request.scope(),query,result);
+            return current;
+        });
         if (!request.runId().isEmpty()) store.pin(request,snapshot.revision());
-        return MemoryPage.newBuilder().setRevision(snapshot.revision()).putAllFacts(snapshot.values().facts())
-                .addAllHistory(page.history()).setNextBefore(page.next())
-                .addAllEpisodes(search(request,snapshot,topK)).build();
+        if (query.hasSemantic()) itemVectors.ifPresent(v -> result.addAllItems(attempt("semantic recall",
+                () -> v.nearest(request.scope(),snapshot.revision(),query),List.of())));
+        return result.addAllEpisodes(search(request,snapshot,topK)).build();
     }
 
     List<Episode> search(Request request, Snapshot snapshot, int limit) {
         if (limit == 0 || episodes.isEmpty()) return List.of();
-        return attempt("episode recall", () -> episodes.orElseThrow().find(request,snapshot,limit), List.of());
+        return attempt("episode recall", () -> episodes.get().find(request,snapshot,limit), List.of());
     }
 
-    public void commit(Request request, Context context, Basis basis, Turn answer, boolean index) {
-        var turn = store.recordTurn(request,basis,answer);
-        boolean embed = index && episodes.isPresent() && !turn.dependencies().contains(MemoryStore.EXACT_REVISION);
-        if (context == null || (!embed && cache.isEmpty())) return;
-        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-            @Override public void afterCommit() {
-                workers.execute(() -> {
-                    cache.ifPresent(c -> attempt("history update", () -> {
-                        c.put(request,context,turn);
-                        return null;
-                    }, null));
-                    if (embed) attempt("episode indexing", () -> episodes.orElseThrow().index(turn), 0);
-                });
-            }
-        });
+    record TurnWritten(Request request, Context context, History turn, boolean embed) {}
+
+    public void commit(Request request, Context context, Basis basis, Turn answer, boolean eligible) {
+        boolean indexable = eligible && episodes.isPresent();
+        var turn = store.recordTurn(request,basis,answer,indexable);
+        boolean embed = indexable && !turn.dependencies().contains(MemoryStore.EXACT_REVISION);
+        if (context != null && (embed || cache.isPresent()))
+            events.publishEvent(new TurnWritten(request,context,turn,embed));
+    }
+
+    @TransactionalEventListener
+    void onTurn(TurnWritten e) {
+        cache.ifPresent(c -> submit("history update", () -> c.put(e.request(),e.context(),e.turn())));
+        if (e.embed()) episodes.ifPresent(v -> submit("episode indexing", () -> v.indexTurn(e.turn().runId())));
+    }
+
+    @TransactionalEventListener
+    void onItem(LongTermStore.Written e) {
+        itemVectors.ifPresent(v -> submit("item indexing", () -> v.indexItem(e.scope(),e.version())));
+    }
+
+    private interface Update { void run() throws Exception; }
+
+    private void submit(String name, Update update) {
+        workers.execute(() -> attempt(name, () -> { update.run(); return null; }, null));
     }
 
     private static <T> T attempt(String operation, Callable<T> task, T fallback) {

@@ -10,9 +10,8 @@ import java.util.concurrent.TimeUnit;
 
 /** Reuse one channel. The caller owns channels supplied via the public constructor. */
 public final class KeelClient implements AutoCloseable, MemoryAccess {
-    private final Channel channel;
-    private final String token;
-    private final boolean owned;
+    private final KeelGrpc.KeelBlockingStub stub;
+    private final ManagedChannel owned;
 
     public KeelClient(Channel channel, String token) { this(channel, token, false); }
 
@@ -21,9 +20,8 @@ public final class KeelClient implements AutoCloseable, MemoryAccess {
     }
 
     private KeelClient(Channel channel, String token, boolean owned) {
-        this.channel = channel;
-        this.token = token;
-        this.owned = owned;
+        this.owned = owned ? (ManagedChannel) channel : null;
+        this.stub = KeelGrpc.newBlockingStub(channel).withInterceptors(header("authorization","Bearer " + token));
     }
 
     public String ask(String userId, String agentId, String sessionId, String query) {
@@ -63,36 +61,51 @@ public final class KeelClient implements AutoCloseable, MemoryAccess {
 
     @Override public MemoryPage readMemory(ExecutionContext ctx, MemoryRead options) {
         if (ctx.getRunId().isBlank()) throw new IllegalArgumentException("Missing Run context");
-        return stub(null).withDeadlineAfter(Math.min(5000,ctx.getRemainingMs()),TimeUnit.MILLISECONDS)
+        return stub.withDeadlineAfter(Math.min(5000,ctx.getRemainingMs()),TimeUnit.MILLISECONDS)
                 .readMemory(ReadMemoryRequest.newBuilder().setRunId(ctx.getRunId()).setOptions(options)
                         .setTarget(target(ctx.getUserId(),ctx.getAgentId(),ctx.getSessionId())).build());
     }
 
     public MemoryPage readMemory(String userId, String agentId, String sessionId, MemoryRead options) {
-        return stub(null).withDeadlineAfter(5,TimeUnit.SECONDS).readMemory(ReadMemoryRequest.newBuilder()
+        return unary().readMemory(ReadMemoryRequest.newBuilder()
                 .setTarget(target(userId,agentId,sessionId)).setOptions(options).build());
     }
 
     public MemoryPage putFact(String userId, String agentId, String sessionId, long revision, String key, String value) {
-        return stub(null).withDeadlineAfter(5,TimeUnit.SECONDS).changeFact(ChangeFactRequest.newBuilder()
+        return unary().changeFact(ChangeFactRequest.newBuilder()
                 .setTarget(target(userId,agentId,sessionId)).setExpectedRevision(revision)
                 .setKey(key).setValue(value).build());
     }
 
     public MemoryPage deleteFact(String userId, String agentId, String sessionId, long revision, String key) {
-        return stub(null).withDeadlineAfter(5,TimeUnit.SECONDS).changeFact(ChangeFactRequest.newBuilder()
+        return unary().changeFact(ChangeFactRequest.newBuilder()
                 .setTarget(target(userId,agentId,sessionId)).setExpectedRevision(revision)
                 .setKey(key).setDelete(true).build());
     }
 
-    /** Forget short-term context while preserving the original transcript and long-term facts. */
+    /** Version zero creates a new key. A replacement must carry the current item version. */
+    public MemoryPage putItem(String userId, String agentId, String sessionId, MemoryItem item) {
+        return changeItem(userId,agentId,sessionId,item,false);
+    }
+
+    public MemoryPage deleteItem(String userId, String agentId, String sessionId, ItemKind kind, String key, long version) {
+        var item = MemoryItem.newBuilder().setKind(kind).setKey(key).setVersion(version).build();
+        return changeItem(userId,agentId,sessionId,item,true);
+    }
+
+    private MemoryPage changeItem(String user, String agent, String session, MemoryItem item, boolean delete) {
+        return unary().changeItem(ChangeItemRequest.newBuilder()
+                .setTarget(target(user,agent,session)).setItem(item).setDelete(delete).build());
+    }
+
+    /** Forget short-term context while preserving the transcript and long-term memory. */
     public void clearHistory(String userId, String agentId, String sessionId) {
-        stub(null).withDeadlineAfter(5,TimeUnit.SECONDS).clearHistory(ClearHistoryRequest.newBuilder()
+        unary().clearHistory(ClearHistoryRequest.newBuilder()
                 .setUserId(userId).setAgentId(agentId).setSessionId(sessionId).build());
     }
 
     public void cancel(String runId) {
-        stub(null).withDeadlineAfter(5,TimeUnit.SECONDS).cancel(CancelRequest.newBuilder().setRunId(runId).build());
+        unary().cancel(CancelRequest.newBuilder().setRunId(runId).build());
     }
 
     public Iterator<QueryEvent> query(String userId, String agentId, String sessionId, String query) {
@@ -101,26 +114,29 @@ public final class KeelClient implements AutoCloseable, MemoryAccess {
 
     /** Pass the same request ID only when retrying the same logical submission. */
     public Iterator<QueryEvent> query(String userId, String agentId, String sessionId, String query, String requestId) {
-        return stub(requestId).withDeadlineAfter(55, TimeUnit.SECONDS)
+        var call = requestId == null ? stub : stub.withInterceptors(header("x-request-id",requestId));
+        return call.withDeadlineAfter(55, TimeUnit.SECONDS)
                 .query(QueryRequest.newBuilder().setUserId(userId).setAgentId(agentId)
                         .setSessionId(sessionId).setQuery(query).build());
     }
 
     public String createSession(String userId, String agentId) {
-        return stub(null).withDeadlineAfter(5, TimeUnit.SECONDS)
+        return unary()
                 .createSession(CreateSessionRequest.newBuilder().setUserId(userId).setAgentId(agentId).build())
                 .getSessionId();
     }
 
-    private KeelGrpc.KeelBlockingStub stub(String requestId) {
-        Metadata headers = new Metadata();
-        headers.put(Metadata.Key.of("authorization", Metadata.ASCII_STRING_MARSHALLER), "Bearer " + token);
-        if (requestId != null) headers.put(Metadata.Key.of("x-request-id", Metadata.ASCII_STRING_MARSHALLER), requestId);
-        return KeelGrpc.newBlockingStub(channel)
-                .withInterceptors(MetadataUtils.newAttachHeadersInterceptor(headers));
+    private KeelGrpc.KeelBlockingStub unary() {
+        return stub.withDeadlineAfter(5,TimeUnit.SECONDS);
+    }
+
+    private static ClientInterceptor header(String name, String value) {
+        var headers = new Metadata();
+        headers.put(Metadata.Key.of(name,Metadata.ASCII_STRING_MARSHALLER),value);
+        return MetadataUtils.newAttachHeadersInterceptor(headers);
     }
 
     @Override public void close() {
-        if (owned) ((ManagedChannel) channel).shutdownNow();
+        if (owned != null) owned.shutdownNow();
     }
 }

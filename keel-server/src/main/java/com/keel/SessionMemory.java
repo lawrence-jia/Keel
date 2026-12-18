@@ -4,20 +4,21 @@ import com.keel.GlobalErrors.BizException;
 import com.keel.ServiceAccess.Caller;
 import com.keel.client.MemoryAccess;
 import com.keel.hook.ExecutionContext;
-import com.keel.memory.MemoryData;
-import com.keel.memory.MemoryStore;
+import com.keel.memory.*;
 import com.keel.protocol.*;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import java.util.function.Function;
+
 import static com.keel.ServerlessRegistryService.computeScope;
 
 /** Local Hooks and authenticated SDK calls share the same data access rules. */
 @Component
 record SessionMemory(JdbcTemplate db, TransactionTemplate tx, ServerlessRegistryService registry,
-                     MemoryData data, MemoryStore store) implements MemoryAccess {
+                     MemoryData data, LongTermStore store, ShortTermStore history) implements MemoryAccess {
     @Override public MemoryPage readMemory(ExecutionContext ctx, MemoryRead options) {
         if (!ctx.equals(HookInvoker.CURRENT.get())) throw new GlobalErrors.ForbiddenException();
         return data.read(new MemoryStore.Request(computeScope(ctx.getUserId(),ctx.getAgentId()),
@@ -34,17 +35,27 @@ record SessionMemory(JdbcTemplate db, TransactionTemplate tx, ServerlessRegistry
     }
 
     MemoryPage change(Caller caller, ChangeFactRequest request) {
-        var target = request.getTarget();
-        String agent = registry.requireActiveAgent(target.getAgentId(),caller).agentId();
         if (!request.hasExpectedRevision() || request.getExpectedRevision() < 0
                 || (!request.hasValue() && !request.getDelete())) throw new BizException("请指定版本和事实变更");
+        return edit(caller,request.getTarget(),scope -> {
+            var change = new MemoryStore.Change(request.getExpectedRevision(),request.getKey(),
+                    request.hasValue() ? request.getValue() : null);
+            var updated = store.change(scope,change);
+            return MemoryPage.newBuilder().setRevision(updated.revision()).putAllFacts(updated.facts()).build();
+        });
+    }
+
+    MemoryPage change(Caller caller, ChangeItemRequest request) {
+        return edit(caller,request.getTarget(),scope -> store.edit(scope,request.getTarget().getSessionId(),
+                request.getItem(),request.getDelete()));
+    }
+
+    private MemoryPage edit(Caller caller, MemoryTarget target, Function<String,MemoryPage> action) {
+        String agent = registry.requireActiveAgent(target.getAgentId(),caller).agentId();
         return tx.execute(status -> {
             requireSession(target.getSessionId(),target.getUserId(),agent,true);
             requireIdle(target.getSessionId());
-            var change = new MemoryStore.Change(request.getExpectedRevision(),request.getKey(),
-                    request.hasValue() ? request.getValue() : null);
-            var updated = store.change(computeScope(target.getUserId(),agent),change);
-            return MemoryPage.newBuilder().setRevision(updated.revision()).putAllFacts(updated.facts()).build();
+            return action.apply(computeScope(target.getUserId(),agent));
         });
     }
 
@@ -53,7 +64,7 @@ record SessionMemory(JdbcTemplate db, TransactionTemplate tx, ServerlessRegistry
         tx.executeWithoutResult(status -> {
             requireSession(request.getSessionId(),request.getUserId(),agent,true);
             requireIdle(request.getSessionId());
-            store.clearHistory(request.getSessionId());
+            history.clearHistory(request.getSessionId());
         });
     }
 

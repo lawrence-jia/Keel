@@ -9,6 +9,7 @@ service Keel {
   rpc Cancel(CancelRequest) returns (CancelReply);
   rpc ReadMemory(ReadMemoryRequest) returns (MemoryPage);
   rpc ChangeFact(ChangeFactRequest) returns (MemoryPage);
+  rpc ChangeItem(ChangeItemRequest) returns (MemoryPage);
   rpc ClearHistory(ClearHistoryRequest) returns (ClearHistoryReply);
 }
 message CreateSessionRequest {
@@ -64,6 +65,7 @@ message MemoryRead {
   int64 before = 2;
   string query = 3;
   int32 top_k = 4;
+  ItemQuery items = 5;
 }
 message ReadMemoryRequest {
   MemoryTarget target = 1;
@@ -74,6 +76,16 @@ message MemoryTurn {
   string run_id = 1;
   string question = 2;
   string answer = 3;
+  int64 sequence = 4;
+  repeated MemoryMessage messages = 5;
+}
+message MemoryMessage {
+  enum Role { UNKNOWN = 0; USER = 1; TOOL_CALL = 2; TOOL_RESULT = 3; ASSISTANT = 4; }
+  Role role = 1;
+  string content = 2;
+  string call_id = 3;
+  string tool_name = 4;
+  bool omitted = 5;
 }
 message Episode {
   MemoryTurn turn = 1;
@@ -85,6 +97,8 @@ message MemoryPage {
   repeated MemoryTurn history = 3;
   int64 next_before = 4;
   repeated Episode episodes = 5;
+  repeated MemoryItem items = 6;
+  int64 next_item_before = 7;
 }
 message ChangeFactRequest {
   MemoryTarget target = 1;
@@ -94,4 +108,30 @@ message ChangeFactRequest {
     string value = 4;
     bool delete = 5;
   }
+}
+
+enum ItemKind { ANY = 0; FACT = 1; DOCUMENT = 2; }
+message ItemQuery {
+  ItemKind kind = 1;
+  string key = 2;
+  oneof match {
+    string text = 3;
+    string semantic = 4;
+  }
+  int32 limit = 5;
+  int64 before = 6;
+}
+message MemoryItem {
+  ItemKind kind = 1;
+  string key = 2;
+  // Expected version on write (0 to create), current version on read.
+  int64 version = 3;
+  string value = 4;
+  string source_run_id = 5;
+  repeated int64 dependencies = 6;
+}
+message ChangeItemRequest {
+  MemoryTarget target = 1;
+  MemoryItem item = 2;
+  bool delete = 3;
 }

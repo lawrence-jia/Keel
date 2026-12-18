@@ -44,7 +44,6 @@ record HostedAgentExecutionEngine(MemoryData memory, DefaultMemoryPolicy default
         if (config.enableMemoryProposals()) tools.add(DefaultMemoryPolicy.PROPOSE_TOOL_DESCRIPTOR);
 
         var hooks = finder.find(manifest, context, trace);
-        var stages = hooks.stages();
         var request = new Request(scope,sessionId,trace.id,question);
         var services = new Services() {
             Context snapshot;
@@ -139,7 +138,6 @@ record HostedAgentExecutionEngine(MemoryData memory, DefaultMemoryPolicy default
                         WHERE r.id=? AND r.status='RUNNING' AND r.deadline_at>clock_timestamp()
                         AND a.status='ENABLED' AND a.release_id IS NOT NULL)
                         """,Boolean.class,trace.id))) throw new GlobalErrors.BizException("运行已终止");
-                authorize(call, name);
                 context.remainingMs();
                 progress.accept("tool");
                 trace.event("TOOL_STARTED", name);
@@ -165,13 +163,13 @@ record HostedAgentExecutionEngine(MemoryData memory, DefaultMemoryPolicy default
             }
         };
 
-        var loop = new AgentLoop(services, mapper, tools, stages, question, context);
+        var loop = new AgentLoop(services, mapper, tools, hooks.stages(), question, context);
         var output = loop.run(agent.maxToolSteps());
         context.remainingMs();
         var p = output.proposal();
         var proposal = defaults.validate(p == null ? null : new MemoryProposal(p.getKey(),p.getValue()),
                 question,config.enableMemoryProposals());
-        var turn = new Turn(output.text(),output.inputBytes(),output.dropped(),output.toolCalls(),proposal);
+        var turn = new Turn(output.text(),output.inputBytes(),output.dropped(),output.toolCalls(),proposal,output.exchanges());
         return new HostedExecutionResult(output.text(),
                 () -> memory.commit(request,services.snapshot,services.basis,turn,services.index));
     }

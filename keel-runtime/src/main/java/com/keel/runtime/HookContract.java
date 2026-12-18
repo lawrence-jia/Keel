@@ -54,7 +54,8 @@ public final class HookContract {
                 model.getToolCallsCount() > 64) throw new IllegalArgumentException("无效模型结果");
         var ids = new java.util.HashSet<String>();
         for (var call : model.getToolCallsList()) {
-            if (call.getId().isBlank() || call.getName().isBlank() || call.getArgumentsJson().isBlank()
+            if (call.getId().isBlank() || call.getIdBytes().size() > 256 || call.getId().indexOf(0) >= 0
+                    || call.getName().isBlank() || call.getArgumentsJson().isBlank()
                     || !ids.add(call.getId())) throw new IllegalArgumentException("工具请求不完整或重复");
         }
     }

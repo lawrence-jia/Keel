@@ -2,7 +2,12 @@ package com.keel;
 
 import com.keel.memory.DefaultMemoryPolicy;
 import com.keel.memory.MemoryStore;
+import com.keel.memory.LongTermStore;
+import com.keel.memory.ShortTermStore;
 import com.keel.client.*;
+import com.keel.protocol.ItemKind;
+import com.keel.protocol.ItemQuery;
+import com.keel.protocol.MemoryItem;
 import com.keel.protocol.MemoryRead;
 import com.keel.protocol.MemoryTurn;
 import com.keel.protocol.RunStatus;
@@ -19,6 +24,7 @@ import com.keel.api.AgentMessage.Role;
 import com.keel.api.AgentMessage.ToolCall;
 import org.junit.jupiter.api.*;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.boot.test.web.server.LocalServerPort;
@@ -170,7 +176,9 @@ class KeelApplicationTest {
     @Autowired JdbcTemplate jdbc;
     final HttpClient http = HttpClient.newHttpClient();
 
-    @Autowired MemoryStore memory;
+    @Autowired LongTermStore memory;
+    @Autowired ShortTermStore historyStore;
+    @Value("${keel.memory.tool-content}") boolean recordToolContent;
     @Autowired ServerlessRegistryService registry;
 
     @BeforeEach
@@ -201,7 +209,7 @@ class KeelApplicationTest {
     @Autowired DefaultMemoryPolicy policy;
 
     private DefaultMemoryPolicy.Selection history(String scope, String session, int budget, int limit, boolean facts) {
-        return policy.select(memory.loadContext(scope,session,limit,null),budget,facts,List.of());
+        return policy.select(historyStore.loadContext(scope,session,limit,null),budget,facts,List.of());
     }
 
     @Test void deletingOrReplacingAFactInvalidatesOnlyDependentTurns() throws Exception {
@@ -377,19 +385,19 @@ class KeelApplicationTest {
         String sid = session(id), scope = ServerlessRegistryService.computeScope("u-admin",id);
         try (var client = KeelClient.local(rpc.getPort(),ADMIN)) {
             for (int i=0;i<7;i++) client.ask("u-admin",id,sid,"turn-" + i);
-            var cached = memory.loadContext(scope,sid,6,null).window();
-            var hit = memory.loadContext(scope,sid,6,cached);
+            var cached = historyStore.loadContext(scope,sid,6,null).window();
+            var hit = historyStore.loadContext(scope,sid,6,cached);
             assertSame(cached,hit.window());
             assertEquals(List.of("turn-1","turn-2","turn-3","turn-4","turn-5","turn-6"),
                     policy.select(hit,10000,true,List.of()).history().stream().map(MemoryStore.ConversationTurn::question).toList());
             memory.change(scope,new MemoryStore.Change(0L,"unit","kg"));
-            var edited = memory.loadContext(scope,sid,6,cached);
+            var edited = historyStore.loadContext(scope,sid,6,cached);
             assertNotSame(cached,edited.window());
             client.ask("u-admin",id,sid,"turn-7");
-            var latest = memory.loadContext(scope,sid,6,edited.window());
+            var latest = historyStore.loadContext(scope,sid,6,edited.window());
             assertNotSame(edited.window(),latest.window());
             client.clearHistory("u-admin",id,sid);
-            var cleared = memory.loadContext(scope,sid,6,latest.window());
+            var cleared = historyStore.loadContext(scope,sid,6,latest.window());
             assertTrue(policy.select(cleared,10000,true,List.of()).history().isEmpty());
         }
     }
@@ -482,6 +490,24 @@ class KeelApplicationTest {
         assertTrue(inputs.get(0).toString().contains("use skill"));
         assertTrue(inputs.get(0).toString().contains("remote"));
         assertTrue(inputs.get(1).toString().contains("filtered"));
+        try (var client = KeelClient.local(rpc.getPort(),"service-one")) {
+            var read = MemoryRead.newBuilder().setHistoryLimit(1).build();
+            var turn = client.readMemory("u-admin",id,session,read).getHistory(0);
+            assertTrue(turn.getSequence() > 0);
+            assertEquals(List.of("USER","TOOL_CALL","TOOL_RESULT","ASSISTANT"),
+                    turn.getMessagesList().stream().map(m -> m.getRole().name()).toList());
+            var call = turn.getMessages(1);
+            var result = turn.getMessages(2);
+            assertEquals("lookup",call.getToolName());
+            assertEquals(call.getCallId(),result.getCallId());
+            assertEquals(!recordToolContent,call.getOmitted());
+            assertEquals(!recordToolContent,result.getOmitted());
+            assertEquals(recordToolContent ? "{\"id\":\"E1\"}" : "",call.getContent());
+            assertEquals(recordToolContent ? "filtered" : "",result.getContent());
+            var stored = jdbc.queryForObject("SELECT exchanges::text FROM t_keel_context_turn",String.class);
+            assertEquals(recordToolContent,stored.contains("filtered") && stored.contains("E1"));
+            assertFalse(stored.contains("found"));
+        }
         var messages = registry.getSessionTrace(session).messages();
         assertEquals(List.of("private-input","调整完成"),messages.stream().map(AgentMessage::content).toList());
         assertEquals(List.of(Role.USER,Role.ASSISTANT), messages.stream().map(AgentMessage::role).toList());
@@ -874,14 +900,17 @@ class KeelApplicationTest {
         publish(remote(id,"beforeRecall","beforeLLM"));
         String sid = session(id), other = session(id);
         try (var client = KeelClient.local(rpc.getPort(),"service-one")) {
-            client.putFact("u-admin",id,sid,0,"language","French");
+            client.putItem("u-admin",id,sid,document("notes","[1,2]"));
+            client.putFact("u-admin",id,sid,1,"language","French");
             MemoryAccess access = client;
             behavior = req -> {
                 if (req.hasBeforeLlm()) return answer("personalized");
                 var ctx = req.getContext();
                 assertThrows(StatusRuntimeException.class, () ->
                         access.readMemory(ctx.toBuilder().setSessionId(other).build()));
-                var page = access.readMemory(ctx);
+                var query = ItemQuery.newBuilder().setKind(ItemKind.DOCUMENT).setKey("notes");
+                var page = access.readMemory(ctx,MemoryRead.newBuilder().setItems(query).build());
+                assertEquals("notes",page.getItems(0).getKey());
                 var busy = assertThrows(StatusRuntimeException.class, () ->
                         client.putFact("u-admin",id,sid,page.getRevision(),"language","Italian"));
                 assertEquals(io.grpc.Status.Code.ALREADY_EXISTS,busy.getStatus().getCode());
@@ -896,7 +925,7 @@ class KeelApplicationTest {
             assertThrows(StatusRuntimeException.class, () -> access.readMemory(expired));
             var options = MemoryRead.newBuilder().setHistoryLimit(5).build();
             assertEquals(1,client.readMemory("u-admin",id,sid,options).getHistoryCount());
-            client.deleteFact("u-admin",id,other,1,"language");
+            client.deleteFact("u-admin",id,other,2,"language");
             assertEquals(0,client.readMemory("u-admin",id,sid,options).getHistoryCount());
             assertEquals(2,registry.getSessionTrace(sid).messages().size());
         }
@@ -934,12 +963,12 @@ class KeelApplicationTest {
         try (var client = KeelClient.local(rpc.getPort(),"service-one")) {
             client.putFact("u-admin",id,sid,0,"unit","km");
             var old = client.execute("u-admin",id,sid,"past","rid");
-            var cache = memory.loadContext(scope,sid,6,null).window();
+            var cache = historyStore.loadContext(scope,sid,6,null).window();
             assertEquals(1,jdbc.update("""
                     UPDATE t_keel_context_turn SET expires_at=now()-interval '1 minute'
                     WHERE run_id=? AND expires_at IS NULL
                     """,old.getRunId()));
-            var fresh = memory.loadContext(scope,sid,6,cache);
+            var fresh = historyStore.loadContext(scope,sid,6,cache);
             assertTrue(policy.select(fresh,10000,true,List.of()).history().isEmpty());
             var page = client.readMemory("u-admin",id,sid,MemoryRead.newBuilder().setHistoryLimit(10).build());
             assertEquals("km",page.getFactsOrThrow("unit"));
@@ -986,6 +1015,150 @@ class KeelApplicationTest {
             var cleared = client.readMemory("u-admin",id,sid,options);
             assertEquals(0,cleared.getHistoryCount());
             assertTrue(client.deleteFact("u-admin",id,sid,cleared.getRevision(),"unit").getFactsMap().isEmpty());
+        }
+    }
+
+    @Test void historyUsesAByteBoundedCursorWithoutSplittingTurns() throws Exception {
+        String id = create();
+        publish(Map.of("agentId",id,"config",Map.of("model","default")));
+        String s = session(id);
+        try (var c = KeelClient.local(rpc.getPort(),"service-one")) {
+            for (int i=0; i<20; i++) c.ask("u-admin",id,s,"问".repeat(3998)+i);
+            // Fill the upper end of the message size range without invoking 1,280 real tools.
+            var batch = new ArrayList<Map<String,String>>();
+            for (int i=0; i<64; i++) batch.add(Map.of("id","x".repeat(200)+i,"name","lookup",
+                    "arguments","{}","result","result".repeat(40)));
+            jdbc.update("UPDATE t_keel_context_turn SET exchanges=?::jsonb",json.writeValueAsString(batch));
+            jdbc.update("UPDATE t_keel_message SET content=? WHERE id IN (SELECT assistant_message_id FROM t_keel_run)",
+                    "答".repeat(16000));
+            var read = MemoryRead.newBuilder().setHistoryLimit(20);
+            var first = c.readMemory("u-admin",id,s,read.build());
+            assertTrue(first.getNextBefore()>0);
+            assertTrue(first.getSerializedSize()<4*1024*1024);
+            var second = c.readMemory("u-admin",id,s,read.setBefore(first.getNextBefore()).build());
+            assertEquals(0,second.getNextBefore());
+            var turns = new ArrayList<>(first.getHistoryList());
+            turns.addAll(second.getHistoryList());
+            assertEquals(20,turns.stream().map(MemoryTurn::getRunId).distinct().count());
+            assertTrue(turns.stream().allMatch(turn -> turn.getMessagesCount()==130));
+            assertEquals(turns.stream().map(MemoryTurn::getSequence).sorted(Comparator.reverseOrder()).toList(),
+                    turns.stream().map(MemoryTurn::getSequence).toList());
+        }
+    }
+
+    private MemoryItem document(String key, String json) {
+        return MemoryItem.newBuilder().setKind(ItemKind.DOCUMENT).setKey(key).setValue(json).build();
+    }
+
+    @Test void itemsSupportScopedSearchKeysetPagingAndProvenanceWithoutPromptInjection() throws Exception {
+        String id = create();
+        publish(Map.of("agentId",id,"config",Map.of("model","default")));
+        String a = session(id), b = session(id);
+        try (var c = KeelClient.local(rpc.getPort(),"service-one")) {
+            var run = c.execute("u-admin",id,a,"first");
+            var doc = document("notes","{\"topic\":\"internal ledger 记忆管理\"}").toBuilder()
+                    .setSourceRunId(run.getRunId()).build();
+            assertThrows(StatusRuntimeException.class, () -> c.putItem("u-admin",id,b,doc));
+            var written = c.putItem("u-admin",id,a,doc).getItems(0);
+            assertEquals(1,written.getVersion());
+            c.putItem("u-admin",id,b,document("more","\"another ledger\""));
+            var query = ItemQuery.newBuilder().setKind(ItemKind.DOCUMENT).setText("Ledger").setLimit(1);
+            var opts = MemoryRead.newBuilder().setItems(query).build();
+            var page = c.readMemory("u-admin",id,b,opts);
+            assertEquals("more",page.getItems(0).getKey());
+            assertEquals(2,page.getNextItemBefore());
+            c.putItem("u-admin",id,b,document("latest","\"ledger\""));
+            var next = opts.toBuilder().setItems(query.setBefore(page.getNextItemBefore())).build();
+            var last = c.readMemory("u-admin",id,a,next);
+            assertEquals(0,last.getNextItemBefore());
+            assertEquals(run.getRunId(),last.getItems(0).getSourceRunId());
+            var chinese = ItemQuery.newBuilder().setKey("notes").setText("记忆");
+            assertEquals(1,c.readMemory("u-admin",id,b,opts.toBuilder().setItems(chinese).build()).getItemsCount());
+            assertEquals(0,c.readMemory("other",id,c.createSession("other",id),opts).getItemsCount());
+            assertEquals(0,c.readMemory("u-admin",id,b,MemoryRead.getDefaultInstance()).getItemsCount());
+            c.ask("u-admin",id,b,"follow-up");
+            assertFalse(observedLlmInputs.get(1).toString().contains("ledger"));
+            c.clearHistory("u-admin",id,a);
+            assertThrows(StatusRuntimeException.class, () ->
+                    c.putItem("u-admin",id,a,doc.toBuilder().setKey("expired-source").build()));
+            assertEquals(1,c.readMemory("u-admin",id,a,next).getItemsCount());
+        }
+    }
+
+    @Test void itemVersionsCascadeAcrossKindsAndStaleEditsRollBack() throws Exception {
+        String id = create();
+        publish(Map.of("agentId",id,"config",Map.of("model","default")));
+        String sid = session(id);
+        try (var c = KeelClient.local(rpc.getPort(),"service-one")) {
+            var original = document("source","[1,2]");
+            var first = c.putItem("u-admin",id,sid,original).getItems(0);
+            var second = document("summary","\"summary\"").toBuilder().addDependencies(first.getVersion()).build();
+            var parent = c.putItem("u-admin",id,sid,second).getItems(0);
+            var fact = MemoryItem.newBuilder().setKind(ItemKind.FACT).setKey("currency").setValue("HKD")
+                    .addDependencies(parent.getVersion()).build();
+            var derived = c.putItem("u-admin",id,sid,fact).getItems(0);
+            assertEquals(List.of(1L,2L),derived.getDependenciesList());
+            c.ask("u-admin",id,sid,"dependent");
+            var options = MemoryRead.newBuilder().setItems(ItemQuery.getDefaultInstance()).setHistoryLimit(1).build();
+            var failed = assertThrows(StatusRuntimeException.class, () ->
+                    c.putItem("u-admin",id,sid,first.toBuilder().addDependencies(derived.getVersion()).build()));
+            assertEquals(io.grpc.Status.Code.ABORTED,failed.getStatus().getCode());
+            var stable = c.readMemory("u-admin",id,sid,options);
+            assertEquals(3,stable.getRevision());
+            assertEquals(3,stable.getItemsCount());
+            assertEquals("HKD",stable.getFactsOrThrow("currency"));
+            c.deleteItem("u-admin",id,sid,ItemKind.DOCUMENT,"source",first.getVersion());
+            var cleared = c.readMemory("u-admin",id,sid,options);
+            assertEquals(0,cleared.getHistoryCount());
+            assertTrue(cleared.getFactsMap().isEmpty());
+            assertEquals(0,cleared.getItemsCount());
+            c.putItem("u-admin",id,sid,original);
+            assertThrows(StatusRuntimeException.class, () -> c.putItem("u-admin",id,sid,first));
+            assertThrows(StatusRuntimeException.class, () -> c.putItem("u-admin",id,sid,second));
+            assertEquals(5,c.readMemory("u-admin",id,sid,options).getItems(0).getVersion());
+        }
+    }
+
+    @Test void independentItemEditsCanBothCommitButOnlyOneWriterWinsForTheSameVersion() throws Exception {
+        String id = create();
+        publish(Map.of("agentId",id,"config",Map.of("model","default")));
+        var sessions = List.of(session(id),session(id));
+        try (var c = KeelClient.local(rpc.getPort(),"service-one")) {
+            for (boolean same : List.of(false,true)) {
+                var start = new CountDownLatch(1);
+                var target = c.readMemory("u-admin",id,sessions.get(0),MemoryRead.newBuilder()
+                        .setItems(ItemQuery.newBuilder().setKey(sessions.get(0))).build());
+                var writers = sessions.stream().map(sid -> CompletableFuture.supplyAsync(() -> {
+                    try {
+                        start.await();
+                        var item = document(same ? sessions.get(0) : sid,"[42]");
+                        if (same) item = item.toBuilder().setValue("[7]").setVersion(target.getItems(0).getVersion()).build();
+                        c.putItem("u-admin",id,sid,item);
+                        return true;
+                    } catch (StatusRuntimeException e) {
+                        assertEquals(io.grpc.Status.Code.ABORTED,e.getStatus().getCode());
+                        return false;
+                    } catch (InterruptedException e) { throw new CompletionException(e); }
+                })).toList();
+                start.countDown();
+                assertEquals(same ? 1 : 2,writers.stream().filter(CompletableFuture::join).count());
+            }
+        }
+    }
+
+    @Test void invalidDocumentsAndInvalidSearchNeverMutateData() throws Exception {
+        String id = create();
+        publish(Map.of("agentId",id,"config",Map.of("model","default")));
+        String s = session(id);
+        try (var c = KeelClient.local(rpc.getPort(),"service-one")) {
+            for (String invalid : List.of("oops","{} []","\""+ "x".repeat(16384)+"\"")) {
+                var error = assertThrows(StatusRuntimeException.class, () ->
+                        c.putItem("u-admin",id,s,document("d",invalid)));
+                assertEquals(io.grpc.Status.Code.INVALID_ARGUMENT,error.getStatus().getCode());
+            }
+            var bad = MemoryRead.newBuilder().setItems(ItemQuery.newBuilder().setLimit(21)).build();
+            assertThrows(StatusRuntimeException.class, () -> c.readMemory("u-admin",id,s,bad));
+            assertEquals(0,count("t_keel_memory"));
         }
     }
 
@@ -1279,7 +1452,7 @@ class KeelApplicationTest {
         String a = session(id), b = session(id);
         try (var conn = jdbc.getDataSource().getConnection(); var stmt = conn.createStatement()) {
             conn.setAutoCommit(false);
-            stmt.execute("UPDATE t_keel_memory SET facts='{}' WHERE scope='"+scope+"'");
+            stmt.execute("UPDATE t_keel_memory SET head=head WHERE scope='"+scope+"'");
             var first = CompletableFuture.supplyAsync(() -> query(id,a,"one"));
             var second = CompletableFuture.supplyAsync(() -> query(id,b,"two"));
             CompletableFuture.allOf(first,second).get(2,TimeUnit.SECONDS);

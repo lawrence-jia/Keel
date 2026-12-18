@@ -23,20 +23,25 @@ flowchart TD
 
 ### 存储与隔离
 
-默认只需 **PostgreSQL**。基座按部门服务凭证限制 Agent 访问范围，长期事实和情景按 `agentId + userId` 隔离，短期历史再限定 `sessionId`。部门无需数据库凭证，也无需计算内部 `scope`。
+默认只需 **PostgreSQL**。部门凭服务令牌访问所属 Agent。长期数据按 `agentId + userId` 隔离，短期消息再限定 `sessionId`。三个存储模块共用一次问答的执行上下文，部门无需数据库凭证，也无需计算内部 `scope`。
 
-| 数据 | 当前存储 | 读写规则 |
+| 模块 | 基座负责 | 业务 Hook 可决定 |
 |---|---|---|
-| [会话与消息](keel-server/src/main/resources/runtime.sql) | `t_keel_session`、`t_keel_message` | 会话绑定用户和 Agent。正文只存一份 |
-| 执行记录 | `t_keel_run` | 用 `runId` 关联消息、发布版本与终态。只有成功轮次可供召回 |
-| [短期上下文](keel-server/src/main/resources/memory.sql) | `t_keel_context_turn` | 按 `run_id` 引用问答，记录召回时的版本、依赖、统计及可选提案 |
-| 长期事实 | `t_keel_memory` | 每个 `scope` 保存一份 JSONB 快照。整体版本 `head` 控制并发更新，每个键的版本用于判断依赖是否有效 |
+| [ShortTermStore](keel-server/src/main/java/com/keel/memory/ShortTermStore.java) | 按完整轮次追加消息、滑动窗口、游标分页、过期和清空 | 选哪些历史、如何压缩 |
+| [LongTermStore](keel-server/src/main/java/com/keel/memory/LongTermStore.java) | 保存事实和文档、记录来源、版本比较写入、失效关联数据 | 从哪些消息提取什么、何时确认 |
+| [IndexStore](keel-server/src/main/java/com/keel/memory/IndexStore.java) | 按键、全文和可选向量检索，过滤失效版本 | 组合候选、排序和注入模型 |
 
-- **快照与提交**　[MemoryStore](keel-server/src/main/java/com/keel/memory/MemoryStore.java) 在只读 `REPEATABLE READ` 事务内读取事实和历史。模型、Embedding 和业务 Hook 调用均在事务外进行。最终回答、上下文记录和 Run 成功状态原子提交。取消、超时或提交失败时一起回滚。
-- **版本与依赖**　首次写事实从版本 0 开始，后续按 `head` 比较更新。删除最后一个键也保留版本号。每轮记录默认事实的键版本，并继承选中历史的依赖。事实删除或变更后，相关旧问答不再参与召回，原始消息保留。
-- **历史清理**　`clearHistory` 记录会话截止位置，立即排除该位置之前的短期历史和情景来源。保留原始消息、长期事实及已完成请求的重放结果。清理、显式事实编辑与新 Run 受理共用会话锁。会话有在途 Run 时，清理和显式编辑返回 `ALREADY_EXISTS`，其他会话可继续使用。
+**一次问答如何落库**
 
-可用 `KEEL_MEMORY_HISTORY_TTL` 设置新轮次的有效期，例如 `30d`。默认 `0s` 表示永久保留。到期后，默认历史、SDK 分页和情景检索都排除该来源，原始消息和已确认事实保留。变更配置不会改写旧轮次的到期时间。
+1. 受理时锁定会话。同一会话只允许一个在途 Run，不同会话可并发。短事务内按同一快照读取事实和历史，随后在事务外执行 Hook、模型及工具。
+2. 成功时原子提交回答、Run 终态和一条 `t_keel_context_turn`。`generation` 是有序、允许跳号的轮次游标。用户与助手正文引用 [原始消息](keel-server/src/main/resources/runtime.sql)，中间工具调用和结果按调用 ID 成对保存。默认只留名称和 ID。显式启用 `KEEL_MEMORY_TOOL_CONTENT=true` 后，每轮最多保存 32 KiB 的完整工具交换，超出预算只保留元数据。保存的是 `afterTool` 处理后的结果，启用前需评估敏感数据。短期消息不保存系统提示和隐式推理。
+3. 取消或失败不产生可召回轮次。`clearHistory` 推进会话截止位置，`KEEL_MEMORY_HISTORY_TTL` 控制新轮次的可见期（默认 `0s` 永久，可设 `30d`）。两者同时限制短期读取和跨会话情景检索，保留原始消息、已确认记忆和幂等重放。清空和显式编辑要求目标会话空闲，否则返回 `ALREADY_EXISTS`。
+
+**长期数据如何更新**
+
+[记忆表](keel-server/src/main/resources/memory.sql) 以 `scope + kind + key` 定位条目。`FACT` 保存文本事实，`DOCUMENT` 保存 JSON 文档，普通文本可用 JSON 字符串。文档仅在显式查询时返回。`t_keel_memory.head` 为范围内的修改分配单调版本，`t_keel_memory_item` 只更新受影响的条目。旧版事实接口比较整体版本，条目接口比较该键的版本，两个不同键可以基于同一份旧快照分别写入。
+
+条目可注明来源 Run 和依赖的有效条目版本。来源用于追溯，依赖用于失效。改写或删除时，同一事务清除依赖旧版本的派生条目，历史和索引在读取时排除失效版本。删除后重建分配新版本。业务 Hook 读取记忆的轮次保守地依赖整份快照。
 
 ### 默认策略
 
@@ -49,8 +54,10 @@ flowchart TD
 ### 可选存储
 
 - [Redis](keel-server/src/main/java/com/keel/memory/HistoryCache.java)　设置 `KEEL_MEMORY_REDIS=true` 和 `SPRING_DATA_REDIS_URL`。缓存按环境、用户与 Agent 范围、会话分键，10 分钟后过期。命中时核对事实版本和可见 Run 列表。缓存过期、失效或不可用时回源 PostgreSQL。
-- [pgvector](keel-server/src/main/java/com/keel/memory/EpisodeIndex.java)　在支持该扩展的 PostgreSQL 初始化基础表后执行 [episodes.sql](deploy/episodes.sql)。设置 `KEEL_MEMORY_EPISODES=true`、`KEEL_EMBEDDING_URL` 和 `KEEL_EMBEDDING_MODEL`。使用可信的内部 OpenAI 兼容 embeddings 接口，启用后会发送检索问题及需要索引的成功问答。按来源 Run 去重并核对版本。无可用向量时返回空候选，保留事实与历史。
-- 两项能力默认关闭。成功提交后通过进程内有界队列更新缓存和向量。队列满或进程退出可能丢失派生更新，默认不回填。跳过默认召回、依赖待确认提案或依赖整份快照的轮次不建情景索引。
+- [pgvector](deploy/episodes.sql)　在初始化基础表后执行脚本，设置 `KEEL_EMBEDDING_URL` 和 `KEEL_EMBEDDING_MODEL`。只使用可信的内部 OpenAI 兼容 embeddings 接口。两个开关独立，默认均关闭。
+  - `KEEL_MEMORY_EPISODES=true` 允许发送检索问题和可索引的成功问答。跳过默认召回、依赖待确认提案或整份快照的轮次不新建情景索引。工具消息不参与向量化。
+  - `KEEL_MEMORY_ITEM_VECTORS=true` 允许发送语义查询和**所有现存及新增**的长期条目，包括文档。启用前核对数据范围。
+- 精确和全文查询直接读取 PostgreSQL 当前数据。[向量索引](keel-server/src/main/java/com/keel/memory/VectorIndex.java) 在提交后异步生成，查询核对范围、版本和模型。后台分批清理失效情景、补齐漏写和模型切换后的索引。向量不可用时语义候选为空，原始数据仍可查询。切换模型请更新模型名，所有实例保持一致。
 
 ## 业务接入
 
@@ -86,7 +93,7 @@ record RecallLanguage(MemoryAccess memory) implements BeforeRecallHook {
 
 **同 JVM** 直接注入基座提供的 `MemoryAccess`，仅在当前 Hook 内使用原始 `ctx`。**跨 JVM** 将已有的 `KeelClient` 注册为 Spring Bean 或通过构造方法传入。客户端用部门服务令牌回读 Keel，复用原有 Channel。回调令牌只用于 Keel 调用部门服务。
 
-`readMemory(ctx)` 只取事实与版本。需要历史或情景时使用 `readMemory(ctx, options)`。基座核对 Run、会话和数据归属，并在 Run 上记下首次读取的事实版本，支持不同实例处理回读。若同一 Run 再次读取时版本发生变化，读取会失败。由于业务代码可以任意组合结果，这类回答及继承它的历史按整份快照失效。使用默认召回时按键检查依赖。
+`readMemory(ctx)` 只取事实与版本。需要历史、条目或情景时使用 `readMemory(ctx, options)`。基座核对 Run、会话和数据归属，并在 Run 上记下首次读取的范围版本，支持不同实例处理回读。若同一 Run 再次读取时版本发生变化，读取会失败。由于业务代码可以任意组合结果，这类回答及继承它的历史按整份快照失效。使用默认召回时按键检查依赖。
 
 | 需要改变的行为 | 实现接口 | 输入与返回 |
 |---|---|---|
@@ -162,6 +169,23 @@ var updated = client.putFact(userId, agentId, sessionId, page.getRevision(), "�
 
 - **查询**　`MemoryRead` 默认只取事实。设置 `historyLimit` 可按从新到旧读取至多 20 轮有效历史。将 `page.getNextBefore()` 传给下一页的 `setBefore(...)`，返回 0 表示结束。指定 `query` 和 `topK`（1 至 10）可同时取得其他会话的情景候选，按余弦距离升序返回，每条问答各截取前 300 字符，筛选阈值由调用方决定。
 - **编辑**　`putFact` 新增或替换一个键，`deleteFact(userId, agentId, sessionId, revision, key)` 删除一个键。两者直接提交已确认事实，跨会话生效。版本冲突时 gRPC 返回 `ABORTED`，重新读取后再决定是否修改。Hook 中需要随问答提交的内容请走提案途径。
+- **消息**　每轮保留原有问答字段，同时提供 `sequence` 和 `messages`。每页历史还受 3 MiB 预算限制，提前翻页时保持工具调用和结果成对。`omitted` 表示内容未保存。
+- **条目**　用 `MemoryRead.items` 指定种类、键、全文关键词或语义查询。通过 `putItem` 和 `deleteItem` 写入，创建时使用版本 0，更新时传入查询返回的条目版本。冲突后重新读取，避免覆盖其他会话的修改。
+
+下面示例在首轮成功后保存一份独立文档，并按关键词检索。沿用上面的 `client` 和三个 ID，导入 `com.keel.protocol.*`。
+
+```java
+var note = MemoryItem.newBuilder().setKind(ItemKind.DOCUMENT)
+        .setKey("plan").setValue("{\"topic\":\"学习计划\"}")
+        .setSourceRunId(result.getRunId()).build();
+var saved = client.putItem(userId, agentId, sessionId, note).getItems(0);
+var search = ItemQuery.newBuilder().setKind(ItemKind.DOCUMENT).setText("学习").setLimit(5);
+var notes = client.readMemory(userId, agentId, sessionId, MemoryRead.newBuilder().setItems(search).build());
+```
+
+- `sourceRunId` 可省略。指定时必须是当前会话内仍可见的成功 Run。用 `addDependencies(saved.getVersion())` 声明派生条目依赖，最多包含 64 个版本（含间接依赖）。文档上限为 16 KiB，事实值最多 500 个字符。
+- `ItemQuery` 可按 `kind` 和 `key` 过滤。`text` 使用 PostgreSQL 的 `simple` 全文检索，含汉字时按连续片段匹配。默认每页 10 条，最多 20 条，按版本倒序。下一页传 `setBefore(notes.getNextItemBefore())`，返回 0 表示结束。
+- 将 `setText(...)` 换为 `setSemantic(...)` 可按余弦距离取最近的条目，不支持翻页。业务 Hook 可以对同一份 `MemoryRead` 调用 `MemoryAccess.readMemory(ctx, options)`。哪些结果进入模型由 Hook 决定。
 
 ### 6. 验证接入
 
@@ -196,7 +220,7 @@ var updated = client.putFact(userId, agentId, sessionId, page.getRevision(), "�
 [动作契约](keel-runtime/src/main/java/com/keel/runtime/HookContract.java) 中，`CONTINUE` 沿用当前输入，`MODIFY` 替换阶段数据，`SKIP` 提供替代结果或跳过提案。开始、召回、上下文和模型阶段还可返回 `TERMINATE` 与回答，直接进入收尾。需要补充信息时把追问作为正常回答提交，用户回复后在同一会话发起新 Run。
 
 - **模型**　`beforeLLM` 返回 `SKIP + ModelResult` 可跳过当步默认模型，两种输出都经过 `afterLLM`。默认适配器仅在实际调用前按 `KEEL_MAX_INPUT_BYTES`（默认 64,000）裁剪完整历史轮次。单次 Hook 输入、输出各限 4 MiB。
-- **工具**　在发布体的 `tools` 中声明 `name`、`description`、`inputSchema`，实现 [ExecuteToolHook](keel-client/src/main/java/com/keel/client/ExecuteToolHook.java) 的 `name()` 和 `execute(...)`，返回 `SKIP + toolResult`。工具名限定在本 Agent 的发布版本内。基座校验工具范围与参数，改写后重新校验，保留调用 ID 和隔离要求。同一 Run 拒绝重复的调用 ID。
+- **工具**　在发布体的 `tools` 中声明 `name`、`description`、`inputSchema`，实现 [ExecuteToolHook](keel-client/src/main/java/com/keel/client/ExecuteToolHook.java) 的 `name()` 和 `execute(...)`，返回 `SKIP + toolResult`。工具名限定在本 Agent 的发布版本内。基座校验工具范围与参数，改写后重新校验，保留调用 ID 和隔离要求。调用 ID 在同一 Run 内必须唯一，UTF-8 编码最多 256 字节。
 - **运行环境**　会话不绑定实例、线程或容器。普通问答由预热线程池承接，仅隔离脚本按需申请沙箱，用后释放。只有管理员可启用 `config.sandboxShell`，沙箱不可用时禁止降级到宿主机。
 
 ### 执行与回收
@@ -212,16 +236,17 @@ var updated = client.putFact(userId, agentId, sessionId, page.getRevision(), "�
 
 - **运行事件**只在 Run 开始与结束、模型、工具、记忆提交和 Hook 失败时异步写入摘要。`beforeLLM` 抛错记录为 `HOOK_FAILED`，不会据此推断模型调用失败。队列满或写入失败时允许丢失事件，不影响会话提交。事件不包含正文、工具参数或凭证。
 - **OpenTelemetry** 为 Run、推理步骤、默认模型、工具和 Hook 调用创建 Span。远程回调通过 gRPC 元数据传递 W3C Trace Context，SDK 在执行 Hook 期间恢复追踪上下文。业务自有模型的耗时计入 `beforeLLM`。
-- **会话记录**来自已提交的问答。管理端注册概览只返回会话摘要，`GET /api/keel/admin/sessions/{conversationId}/messages` 返回最近 20 轮成功问答。系统提示、工具调用和中间结果只参与本轮推理，Keel 不再保存整段推理快照。旧库中的 `t_keel_session_messages` 停止读写，历史数据不会自动删除。
+- **会话记录**来自已提交的问答。管理端注册概览只返回会话摘要，`GET /api/keel/admin/sessions/{conversationId}/messages` 返回最近 20 轮成功问答。管理端的会话记录不返回工具内容。业务方可通过 SDK 读取短期工具消息，正文受存储开关限制。旧库中的 `t_keel_session_messages` 停止读写，历史数据不会自动删除。
 
 ## 从旧版升级
 
 新库启动时自动建表。已有库先备份，等待在途 Run 结束并停止旧进程。以下脚本均只执行一次，按原版本选择起点。
 
 1. 仍使用 SDK 实例注册方案时，先执行 [服务绑定升级脚本](deploy/upgrade-hooks.sql)，后续按稳定服务名重新发布旧远程绑定。已有 DNS 逻辑地址可沿用。
-2. 使用旧记忆表 `t_keel_memory_change` 的库执行 [记忆与工具升级脚本](deploy/upgrade-memory.sql)，再启动新版 Keel。脚本保留原始消息、运行、凭证、长期事实和发布记录，去掉旧请求 ID 的内部前缀，移除重复的问答副本及旧授权表。曾改写或删除过事实的范围无法可靠还原旧依赖，保留原始对话，从新轮次重建短期上下文。
-3. 启动时自动添加会话历史截止位置 `context_cutoff`、历史过期时间 `expires_at` 和 Run 的可空字段 `memory_revision`，保留已有历史。旧内部记忆引擎扩展已移除。自定义行为改用已有 Hook，按需注入 `MemoryAccess`。使用新记忆 RPC 需升级服务端和 SDK，原问答协议不变。
-4. 旧版含非空 `mcpCode` 的发布和同 JVM 绑定会停用。前者须审核工具范围后按通用工具重新发布，后者由管理员核实本地实现后重新发布。新 SDK 的结构化结果和取消 RPC 需要新版服务端。
+2. 使用旧记忆表 `t_keel_memory_change` 的库执行 [记忆与工具升级脚本](deploy/upgrade-memory.sql)。脚本保留原始消息、运行、凭证、长期事实和发布记录，去掉旧请求 ID 的内部前缀，移除重复的问答副本及旧授权表。曾改写或删除过事实的范围无法可靠还原旧依赖，保留原始对话，从新轮次重建短期上下文。
+3. 仍有 `t_keel_memory.facts` 列时，执行 [条目迁移脚本](deploy/upgrade-memory-items.sql)，保留每个事实原有版本与范围版本，并为已有轮次回填会话 ID。
+4. 首次启动先关闭两个向量开关。已有向量库在基础表初始化完成后重跑 [向量脚本](deploy/episodes.sql)，再按需启用。启动时自动添加会话历史截止位置 `context_cutoff`、历史过期时间 `expires_at` 和 Run 的可空字段 `memory_revision`，保留已有历史。旧内部记忆引擎扩展已移除。自定义行为改用已有 Hook，按需注入 `MemoryAccess`。使用新记忆 RPC 需升级服务端和 SDK，原问答协议不变。
+5. 旧版含非空 `mcpCode` 的发布和同 JVM 绑定会停用。前者须审核工具范围后按通用工具重新发布，后者由管理员核实本地实现后重新发布。新 SDK 的结构化结果和取消 RPC 需要新版服务端。
 
 ## 本地验证
 
@@ -234,6 +259,10 @@ docker compose up -d --wait postgres
 # 可选，验证真实容器沙箱
 docker pull alpine:3.21
 ./mvnw clean verify -Dkeel.docker.tests=true
+
+# 可选，验证旧库迁移和向量补建。测试会自动创建并销毁独立数据库容器
+docker pull pgvector/pgvector:pg16
+./mvnw clean verify -Dkeel.vector.tests=true
 ```
 
 本地启动前设置 `KEEL_ADMIN_TOKEN` 和 `KEEL_MASTER_KEY`。首次可分别用 `openssl rand -hex 32` 和 `openssl rand -base64 32` 生成，已有加密凭证的环境须复用原主密钥。使用默认模型时配置 `KEEL_MODEL_URL`、`KEEL_MODEL` 和 `KEEL_MODEL_KEY`。
