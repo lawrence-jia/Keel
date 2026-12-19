@@ -17,11 +17,11 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 @Component
 class CredentialStore {
     private final JdbcTemplate db;
-    private final ServerlessRegistryService audit;
+    private final AgentRegistry audit;
     private final SecureRandom random = new SecureRandom();
     private final SecretKeySpec key;
 
-    CredentialStore(JdbcTemplate db, ServerlessRegistryService audit, @Value("${KEEL_MASTER_KEY:}") String encoded) {
+    CredentialStore(JdbcTemplate db, AgentRegistry audit, @Value("${KEEL_MASTER_KEY:}") String encoded) {
         this.db = db;
         this.audit = audit;
         byte[] bytes = Base64.getDecoder().decode(encoded);

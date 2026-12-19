@@ -28,9 +28,9 @@ public record DefaultMemoryPolicy(MemoryData data) {
 
     public record Selection(Basis basis, Map<String,String> facts, List<ConversationTurn> history, int dropped) {}
 
-    public MemoryProposal validate(MemoryProposal proposal, String query, boolean enabled) {
+    public MemoryProposal validate(MemoryProposal proposal, String query) {
         if (proposal == null) return null;
-        if (!enabled || !verbatim(query,proposal.key(),100) || !verbatim(query,proposal.value(),500))
+        if (!verbatim(query,proposal.key(),100) || !verbatim(query,proposal.value(),500))
             throw new IllegalArgumentException("记忆提案无效");
         return proposal;
     }

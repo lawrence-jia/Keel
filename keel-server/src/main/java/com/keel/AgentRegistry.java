@@ -2,21 +2,17 @@ package com.keel;
 
 import com.keel.GlobalErrors.BizException;
 import com.keel.api.AgentMessage;
-import com.keel.ReleaseController.Manifest;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
-import java.sql.Timestamp;
-import java.time.Instant;
 import java.util.*;
 
 @Service
-public class ServerlessRegistryService {
-    public record AgentRecord(String agentId, String name, String description, int maxToolSteps,
-                              String status, String departmentId, String releaseId, boolean online,
-                              String updatedAt, Manifest manifest) {}
+public class AgentRegistry {
+    public record AgentRecord(String agentId, String departmentId, String name, String description,
+                              String hookAddress, String createdAt) {}
 
     public record SessionTraceView(
             String conversationId, String agentId, String userId,
@@ -34,16 +30,22 @@ public class ServerlessRegistryService {
     ) {}
 
     private final JdbcTemplate jdbc;
-    private final ObjectMapper mapper;
-    public ServerlessRegistryService(
-            JdbcTemplate jdbc,
-            ObjectMapper mapper
-    ) {
+    public AgentRegistry(JdbcTemplate jdbc) {
         this.jdbc = jdbc;
-        this.mapper = mapper;
     }
 
-    public AgentRecord requireActiveAgent(String rawAgentId, ServiceAccess.Caller caller) {
+    @Transactional
+    public String register(String department, String name, String description, String address, String actor) {
+        String id = "agt_" + UUID.randomUUID().toString().replace("-", "");
+        jdbc.update("""
+                INSERT INTO t_keel_agent(agent_id,department_id,name,description,hook_address)
+                VALUES(?,?,?,?,?)
+                """, id, department, name == null ? id : name.trim(), description, address);
+        recordAudit(actor, "CREATE", "AGENT", id, department);
+        return id;
+    }
+
+    public AgentRecord requireAgent(String rawAgentId, ServiceAccess.Caller caller) {
         if (rawAgentId == null || rawAgentId.isBlank()) throw new BizException("缺少 agentId");
         String agentId = rawAgentId.trim();
         List<AgentRecord> rows = loadAgents(agentId);
@@ -52,20 +54,7 @@ public class ServerlessRegistryService {
         }
         AgentRecord agent = rows.get(0);
         if (!caller.admin() && !caller.department().equals(agent.departmentId())) throw new GlobalErrors.ForbiddenException();
-        if (!"ENABLED".equals(agent.status())) {
-            throw new BizException(HttpStatus.FORBIDDEN, "A000403", "所选 Agent 已停用");
-        }
-        if (!agent.online()) {
-            throw new BizException(HttpStatus.SERVICE_UNAVAILABLE, "B000503",
-                    "Agent 对应版本未就绪（" + agent.releaseId() + "）");
-        }
         return agent;
-    }
-
-    void requireEnabled(AgentRecord agent) {
-        if (!Boolean.TRUE.equals(jdbc.queryForObject("""
-                SELECT EXISTS(SELECT 1 FROM t_keel_agent WHERE agent_id=? AND status='ENABLED' AND release_id IS NOT NULL)
-                """, Boolean.class, agent.agentId()))) throw new GlobalErrors.ForbiddenException();
     }
 
     private List<SessionTraceView> traces(String session) {
@@ -112,19 +101,6 @@ public class ServerlessRegistryService {
                 session.scopeLabel(),messages,session.updateTime());
     }
 
-    public RegistryView setAgentStatus(String agentId, String status, String actor) {
-        String cleanStatus = status == null ? "" : status.trim();
-        if (!"ENABLED".equals(cleanStatus) && !"DISABLED".equals(cleanStatus)) {
-            throw new BizException("状态必须为 ENABLED 或 DISABLED");
-        }
-        int updated = jdbc.update("UPDATE t_keel_agent SET status = ?, update_time = ? WHERE agent_id = ?",
-                cleanStatus, Timestamp.from(Instant.now()), agentId);
-        if (updated == 0) throw new BizException(HttpStatus.NOT_FOUND, "A000404", "目标 Agent 不存在");
-        recordAudit(actor, "ENABLED".equals(cleanStatus) ? "ENABLE_AGENT" : "DISABLE_AGENT",
-                "AGENT", agentId, "切换 Agent 状态为 " + cleanStatus);
-        return getAdminRegistryView();
-    }
-
     Map<String,String> scopeLabels(Set<String> scopes) {
         var labels = new HashMap<String,String>();
         jdbc.query("""
@@ -137,10 +113,6 @@ public class ServerlessRegistryService {
             labels.put(rs.getString(1),rs.getString(3)+" · "+rs.getString(2));
         }, (Object)scopes.toArray(String[]::new));
         return labels;
-    }
-
-    public int onlineAgentCount() {
-        return jdbc.queryForObject("SELECT count(*) FROM t_keel_agent WHERE status='ENABLED' AND release_id IS NOT NULL",Integer.class);
     }
 
     public void recordAudit(String actor, String action, String targetType, String targetId, String detail) {
@@ -160,26 +132,11 @@ public class ServerlessRegistryService {
     }
 
     private List<AgentRecord> loadAgents(String agentId) {
-        String filter = agentId == null ? "" : " WHERE a.agent_id=?";
+        String filter = agentId == null ? " ORDER BY create_time DESC,agent_id" : " WHERE agent_id=?";
         return jdbc.query("""
-                SELECT a.agent_id,a.name,a.description,a.max_tool_steps,a.status,
-                       a.department_id,a.release_id,a.update_time,r.manifest
-                FROM t_keel_agent a LEFT JOIN t_keel_release r ON r.release_id=a.release_id
-                    AND r.department_id=a.department_id AND r.status='READY'
-                """ + filter + " ORDER BY a.create_time,a.agent_id", (rs,i) -> {
-            var manifest = manifest(rs.getString(9));
-            var id = rs.getString(1);
-            return new AgentRecord(id,rs.getString(2),rs.getString(3),rs.getInt(4),
-                    rs.getString(5),rs.getString(6),rs.getString(7),manifest != null && id.equals(manifest.agentId()),
-                    rs.getTimestamp(8).toInstant().toString(),manifest);
-        }, agentId == null ? new Object[0] : new Object[]{agentId});
-    }
-
-    private Manifest manifest(String raw) {
-        if (raw == null) return null;
-        try { return mapper.readValue(raw, Manifest.class); }
-        catch (com.fasterxml.jackson.core.JsonProcessingException e) {
-            throw new IllegalStateException("发布配置无效",e);
-        }
+                SELECT agent_id,department_id,name,description,hook_address,create_time FROM t_keel_agent
+                """ + filter, (rs,i) -> new AgentRecord(rs.getString(1),rs.getString(2),rs.getString(3),
+                rs.getString(4),rs.getString(5),rs.getTimestamp(6).toInstant().toString()),
+                agentId == null ? new Object[0] : new Object[]{agentId});
     }
 }

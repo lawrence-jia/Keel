@@ -14,11 +14,11 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 
 @Component
 final class ServiceAccess {
-    record Caller(String department, boolean publish) {
+    record Caller(String department, boolean register) {
         boolean admin() { return department == null; }
         String actor() { return admin() ? "admin" : department; }
-        void requirePublish(String target) {
-            if (!admin() && (!publish || !department.equals(target))) throw new ForbiddenException();
+        void requireRegistration(String target) {
+            if (!admin() && (!register || !department.equals(target))) throw new ForbiddenException();
         }
     }
 
@@ -36,7 +36,7 @@ final class ServiceAccess {
         String token = header.substring(7);
         if (!adminToken.isBlank() && MessageDigest.isEqual(adminToken.getBytes(UTF_8), token.getBytes(UTF_8)))
             return new Caller(null, true);
-        return db.query("SELECT department_id,can_publish FROM t_keel_service_access WHERE token_hash=?",
+        return db.query("SELECT department_id,can_register FROM t_keel_service_access WHERE token_hash=?",
                 (rs,i) -> new Caller(rs.getString(1),rs.getBoolean(2)),hash(token))
                 .stream().findFirst().orElseThrow(UnauthorizedException::new);
     }

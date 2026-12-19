@@ -2,7 +2,7 @@ package com.keel;
 
 import com.keel.GlobalErrors.BizException;
 import com.keel.HostedAgentExecutionEngine.HostedExecutionResult;
-import com.keel.ServerlessRegistryService.AgentRecord;
+import com.keel.AgentRegistry.AgentRecord;
 import com.keel.ServiceAccess.Caller;
 import com.keel.protocol.RunResult;
 import com.keel.protocol.RunStatus;
@@ -57,7 +57,7 @@ public class AgentStreamService {
                 synchronized (this) {
                     if (active.get(id) != this) return;
                     runner = Thread.currentThread();
-                    trace = telemetry.start(id,agent.releaseId());
+                    trace = telemetry.start(id);
                     if (db.update("UPDATE t_keel_run SET trace_id=? WHERE id=? AND status='RUNNING'",trace.traceId,id) == 0) {
                         observeTerminal(this);
                         return;
@@ -66,7 +66,6 @@ public class AgentStreamService {
                     var target = stream;
                     if (target != null) meta(target,id,input.sessionId(),messageId,trace.traceId);
                 }
-                registry.requireEnabled(agent);
                 var output = engine.execute(input,agent,deadline,() -> done,trace,
                         this::progress);
                 complete(this,output);
@@ -87,7 +86,7 @@ public class AgentStreamService {
     private final JdbcTemplate db;
     private final TransactionTemplate tx;
     private final HostedAgentExecutionEngine engine;
-    private final ServerlessRegistryService registry;
+    private final AgentRegistry registry;
     private final Telemetry telemetry;
     private final SessionMemory memory;
     private final ThreadPoolExecutor executor;
@@ -96,7 +95,7 @@ public class AgentStreamService {
     private final ConcurrentMap<String,Run> active = new ConcurrentHashMap<>();
 
     AgentStreamService(JdbcTemplate db, TransactionTemplate tx, HostedAgentExecutionEngine engine, SessionMemory memory,
-                       ThreadPoolExecutor executor, ServerlessRegistryService registry, Telemetry telemetry,
+                       ThreadPoolExecutor executor, AgentRegistry registry, Telemetry telemetry,
                        @Value("${keel.deadline-ms:45000}") long deadlineMs) {
         this.memory = memory;
         this.registry = registry;
@@ -109,7 +108,7 @@ public class AgentStreamService {
     }
 
     String createSession(Caller caller, String userId, String agentId) {
-        var agent = registry.requireActiveAgent(agentId,caller);
+        var agent = registry.requireAgent(agentId,caller);
         String id = "ses_" + UUID.randomUUID().toString().replace("-", "");
         db.update("""
                 INSERT INTO t_keel_session(conversation_id,user_id,agent_id,title,last_time,create_time,update_time)
@@ -124,7 +123,7 @@ public class AgentStreamService {
         String request = input.requestId() == null ? UUID.randomUUID().toString() : input.requestId();
         if (!request.matches("[a-zA-Z0-9_-]{1,64}")) throw new BizException("请求标识无效");
         if (input.sessionId() == null || input.sessionId().isBlank()) throw new BizException("缺少 sessionId");
-        var agent = registry.requireActiveAgent(input.agentId(),caller);
+        var agent = registry.requireAgent(input.agentId(),caller);
         var run = new Run(agent,new AskInput(input.userId(),question,agent.agentId(),request,input.sessionId()),stream);
         stream.onDisconnect(() -> run.stream = null);
         Map<String,Object> previous;
@@ -161,7 +160,7 @@ public class AgentStreamService {
         var q = run.input;
         String sid = q.sessionId();
         memory.requireSession(sid,q.userId(),q.agentId(),true);
-        String scope = ServerlessRegistryService.computeScope(q.userId(),q.agentId());
+        String scope = AgentRegistry.computeScope(q.userId(),q.agentId());
         String fingerprint = ServiceAccess.hash(scope + "\n" + sid + "\n" + q.question());
         var rows = db.queryForList("""
                 SELECT r.id, r.assistant_message_id, r.request_fingerprint, r.trace_id, r.status, r.error_code, r.error_message, m.content
@@ -185,10 +184,10 @@ public class AgentStreamService {
                 """,userMessage,sid,q.question(),run.messageId,sid);
         db.update("""
                 INSERT INTO t_keel_run(id,user_id,conversation_id,request_id,request_fingerprint,agent_id,scope,
-                    user_message_id,assistant_message_id,status,deadline_at,create_time,update_time,release_id)
-                VALUES(?,?,?,?,?,?,?,?,?,'RUNNING',clock_timestamp()+? * interval '1 millisecond',now(),now(),?)
+                    user_message_id,assistant_message_id,status,deadline_at,create_time,update_time)
+                VALUES(?,?,?,?,?,?,?,?,?,'RUNNING',clock_timestamp()+? * interval '1 millisecond',now(),now())
                 """,run.id,q.userId(),sid,q.requestId(),fingerprint,q.agentId(),scope,userMessage,run.messageId,
-                run.deadline-System.currentTimeMillis(),run.agent.releaseId());
+                run.deadline-System.currentTimeMillis());
         return null;
     }
 
@@ -198,7 +197,6 @@ public class AgentStreamService {
             long remaining = run.deadline - System.currentTimeMillis();
             if (remaining <= 0) return false;
             db.queryForObject("SELECT set_config('statement_timeout',?,true)",String.class,remaining + "ms");
-            registry.requireEnabled(run.agent);
             res.persist().run();
             db.update("UPDATE t_keel_message SET content=?,update_time=now() WHERE id=?",res.answer(),run.messageId);
             db.update("UPDATE t_keel_session SET last_time=now(),update_time=now() WHERE conversation_id=?",run.input.sessionId());
@@ -316,7 +314,7 @@ public class AgentStreamService {
     List<Map<String,Object>> events(Caller caller, String id) {
         requireRun(caller,id);
         return db.queryForList("""
-                SELECT r.trace_id,r.release_id,e.* FROM t_keel_run r JOIN t_keel_event e ON r.id=e.run_id
+                SELECT r.trace_id,e.* FROM t_keel_run r JOIN t_keel_event e ON r.id=e.run_id
                 WHERE r.id=? ORDER BY e.sequence
                 """,id);
     }

@@ -1,7 +1,6 @@
 import { useState } from 'react'
-import { Link } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
-import { ChartNoAxesGantt, RotateCw, ChevronRight } from 'lucide-react'
+import { ChartNoAxesGantt, RotateCw } from 'lucide-react'
 import { api, enc } from '../../api/http'
 import { Dialog, Id, State, Empty } from '../../ui/Common'
 import { type Trace, stages, traceSummary, isFailure, interval, terminal } from './trace'
@@ -58,12 +57,6 @@ export function EventDialog({ id, close }: { id: string; close: () => void }) {
             <div>
               <small>Trace ID</small> <Id value={first.trace_id} />
             </div>
-          )}
-          {first.release_id && (
-            <Link to={'/releases/' + enc(first.release_id)}>
-              查看运行版本
-              <ChevronRight />
-            </Link>
           )}
         </div>
       )}
@@ -128,7 +121,6 @@ function Waterfall({ events }: { events: Trace[] }) {
             e.tool,
             e.hook,
             e.action,
-            e.service_version,
             e.model_source === 'default'
               ? '默认模型'
               : e.model_source === 'department'

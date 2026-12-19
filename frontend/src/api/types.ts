@@ -1,31 +1,10 @@
-export interface Tool {
-  name: string
-  description: string
-  inputSchema: Record<string, unknown>
-}
-export interface Manifest {
-  config: {
-    model: string | null
-    systemPrompt: string | null
-    enableMemoryProposals: boolean
-    sandboxShell: boolean
-  }
-  tools: Tool[]
-  localHooks: boolean
-  hookAddress: string | null
-  serviceVersion: string | null
-}
 export interface Agent {
   agentId: string
   departmentId: string
   name: string
   description: string | null
-  status: string
-  online: boolean
-  releaseId: string | null
-  manifest: Manifest | null
-  updatedAt: string
-  maxToolSteps: number
+  hookAddress: string | null
+  createdAt: string
 }
 export interface Session {
   conversationId: string
@@ -34,7 +13,6 @@ export interface Session {
   scope: string
   scopeLabel: string
   updateTime: string
-  messages: { role: string; content: string }[]
 }
 export interface Registry {
   agents: Agent[]
@@ -54,16 +32,6 @@ export interface Health {
   keelPort: number
   grpcPort: number
   memoryStatus: string
-  onlineAgents: number
-}
-export interface Release {
-  releaseId: string
-  environment: string
-  status: string
-  serviceVersion: string | null
-  active: boolean
-  error: string | null
-  agentIds: string[]
 }
 export interface Run {
   generation: number
@@ -101,8 +69,3 @@ export interface Memory {
 }
 
 export const registry = '/admin/registry'
-export const agentState = (a: Agent) =>
-  a.status !== 'ENABLED' ? 'disabled' : !a.releaseId ? 'draft' : a.online ? 'ready' : 'offline'
-export const agentLabels = { ready: '已发布', draft: '未发布', disabled: '已停用', offline: '未就绪' }
-export const binding = (m: Manifest | null) =>
-  !m ? '—' : m.localHooks ? '同 JVM' : m.hookAddress ? '远程 Hook' : '默认配置'

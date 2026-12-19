@@ -42,7 +42,6 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.util.*;
 
-
 import static org.junit.jupiter.api.Assertions.*;
 
 @org.springframework.test.annotation.DirtiesContext
@@ -91,6 +90,8 @@ class KeelApplicationTest {
             };
             hooks.add(hook);
         }
+        if (List.of(names).contains("executeTool") && !List.of(names).contains("onRunStart"))
+            hooks.add((OnRunStartHook)(ctx,q) -> KeelHooks.start("",lookup()));
         return KeelHooks.discover(id,hooks.toArray(Hook[]::new));
     }
 
@@ -179,7 +180,7 @@ class KeelApplicationTest {
     @Autowired LongTermStore memory;
     @Autowired ShortTermStore historyStore;
     @Value("${keel.memory.tool-content}") boolean recordToolContent;
-    @Autowired ServerlessRegistryService registry;
+    @Autowired AgentRegistry registry;
 
     @BeforeEach
     void initTables() {
@@ -214,8 +215,7 @@ class KeelApplicationTest {
 
     @Test void deletingOrReplacingAFactInvalidatesOnlyDependentTurns() throws Exception {
         String id = create();
-        publish(Map.of("agentId",id,"config",Map.of("model","default")));
-        String a = session(id), b = session(id), scope = ServerlessRegistryService.computeScope("u-admin",id);
+        String a = session(id), b = session(id), scope = AgentRegistry.computeScope("u-admin",id);
         query(id,a,"prior A");
         query(id,b,"prior B");
         assertEquals(0,count("t_keel_memory"));
@@ -261,7 +261,7 @@ class KeelApplicationTest {
 
     private String create() throws Exception {
         var created = post("agents",Map.of("name","部门助手","departmentId","one"));
-        assertEquals("CREATED",created.get("status").asText());
+        assertFalse(created.has("status"));
         return created.get("agentId").asText();
     }
 
@@ -330,34 +330,22 @@ class KeelApplicationTest {
                 HttpResponse.BodyHandlers.ofString());
     }
 
-    private Map<String,Object> target(String id, int port) throws Exception {
+    private void target(String id, int port) throws Exception {
         String address = "127.0.0.1:" + port;
-        var reply = put("admin/hook-services", Map.of("departmentId","one","hookAddress",address,
-                "serviceVersion","1","token",CALLBACK),ADMIN);
+        var reply = put("admin/hook-services",Map.of("departmentId","one","hookAddress",address,"token",CALLBACK),ADMIN);
         assertEquals(200,reply.statusCode(),reply.body());
-        return new HashMap<>(Map.of("agentId",id,"hookAddress",address,"serviceVersion","1"));
+        jdbc.update("UPDATE t_keel_agent SET hook_address=? WHERE agent_id=?",address,id);
     }
 
-    private Map<String,Object> remote(String id, String... names) throws Exception {
-        if (department == null) department = new HookService(binding(id,names),0,"1",CALLBACK,null,null);
-        var body = target(id,department.port());
-        if (List.of(names).contains("executeTool")) body.put("tools",List.of(lookup()));
-        return body;
+    private void remote(String id, String... names) throws Exception {
+        department = new HookService(binding(id,names),0,CALLBACK,null,null);
+        target(id,department.port());
     }
 
-    private Map<String,Object> lookup() {
-        var tool = new HashMap<String,Object>();
-        tool.put("name","lookup");
-        tool.put("description","查询");
-        tool.put("inputSchema",Map.of("type","object","required",List.of("id"),
-                "properties",Map.of("id",Map.of("type","string"))));
-        return tool;
-    }
-
-    private String publish(Map<String,?> body) throws Exception {
-        var release = post("releases",body);
-        assertEquals("READY",release.path("status").asText(),release.toString());
-        return release.path("releaseId").asText();
+    private static Tool lookup() {
+        return KeelHooks.tool("lookup","查询","""
+                {"type":"object","required":["id"],"properties":{"id":{"type":"string"}}}
+                """);
     }
 
     private String session(String id) {
@@ -381,8 +369,7 @@ class KeelApplicationTest {
 
     @Test void cachedHistoryRequiresTheSameVisibleWindowAndFactHead() throws Exception {
         String id = create();
-        publish(Map.of("agentId",id,"config",Map.of("model","default")));
-        String sid = session(id), scope = ServerlessRegistryService.computeScope("u-admin",id);
+        String sid = session(id), scope = AgentRegistry.computeScope("u-admin",id);
         try (var client = KeelClient.local(rpc.getPort(),ADMIN)) {
             for (int i=0;i<7;i++) client.ask("u-admin",id,sid,"turn-" + i);
             var cached = historyStore.loadContext(scope,sid,6,null).window();
@@ -404,8 +391,7 @@ class KeelApplicationTest {
 
     @Test void clearHistoryPreservesTranscriptFactsReplayAndOtherSessions() throws Exception {
         String id = create(), other = create();
-        for (var agent : List.of(id,other)) publish(Map.of("agentId",agent,"config",Map.of("model","default")));
-        var scope = ServerlessRegistryService.computeScope("u-admin",id);
+        var scope = AgentRegistry.computeScope("u-admin",id);
         memory.change(scope,new MemoryStore.Change(0L,"language","French"));
         String a = session(id), b = session(id);
         try (var client = KeelClient.local(rpc.getPort(),"service-one")) {
@@ -433,9 +419,8 @@ class KeelApplicationTest {
         assertTrue(executor.getPoolSize() >= executor.getCorePoolSize());
         assertEquals(128,executor.getQueue().remainingCapacity());
         String id = create(), other = create();
-        assertThrows(StatusRuntimeException.class, () -> session(id));
-        for (var agent : List.of(id,other))
-            publish(Map.of("agentId",agent,"config",Map.of("model","default","systemPrompt","帮助")));
+        assertThrows(StatusRuntimeException.class, () -> session("unregistered"));
+
         String a = session(id), b = session(id);
         assertNotEquals(a,b);
         assertEquals(0,count("t_keel_run"));
@@ -466,9 +451,9 @@ class KeelApplicationTest {
     @Test void customModelAndToolsUseAuthenticatedHooksOnly() throws Exception {
         configured = false;
         String id = create();
-        var release = publish(remote(id,HookContract.NAMES.toArray(String[]::new)));
+        remote(id,HookContract.NAMES.toArray(String[]::new));
         behavior = req -> switch (req.getInputCase()) {
-            case ON_RUN_START -> HookReply.newBuilder().setAction(MODIFY).setInstruction("use skill").build();
+            case ON_RUN_START -> KeelHooks.start("use skill", lookup());
             case BEFORE_RECALL -> HookReply.newBuilder().setAction(SKIP)
                     .setFacts(Facts.newBuilder().putValues("fact","remote")).build();
             case BEFORE_LLM -> req.getContext().getStep() == 0 ? call("lookup","{\"id\":\"E1\"}") : answer("部门");
@@ -484,7 +469,7 @@ class KeelApplicationTest {
         assertTrue(observedLlmInputs.isEmpty());
         assertEquals(0,acquisitions.get());
         assertEquals(HookContract.NAMES,callbacks.stream().map(HookContract::name).collect(java.util.stream.Collectors.toSet()));
-        assertTrue(callbacks.stream().allMatch(c -> c.getContext().getReleaseId().equals(release)
+        assertTrue(callbacks.stream().allMatch(c -> c.getContext().getAgentId().equals(id)
                 && c.getContext().getSessionId().equals(session) && c.getContext().getRemainingMs() > 0));
         var inputs = callbacks.stream().filter(HookRequest::hasBeforeLlm).map(HookRequest::getBeforeLlm).toList();
         assertTrue(inputs.get(0).toString().contains("use skill"));
@@ -520,7 +505,7 @@ class KeelApplicationTest {
     }
     @Test void remoteHooksShareARunTraceButHaveDistinctSpans() throws Exception {
         String id = create();
-        publish(remote(id,"beforeLLM","executeTool"));
+        remote(id,"beforeLLM","executeTool");
         var spans = new CopyOnWriteArrayList<io.opentelemetry.api.trace.SpanContext>();
         behavior = req -> {
             spans.add(Span.current().getSpanContext());
@@ -546,7 +531,7 @@ class KeelApplicationTest {
 
     @Test void invalidHookOrServiceFailureNeverFallsThroughToDefault() throws Exception {
         String id = create();
-        var release = publish(remote(id,"beforeLLM","afterLLM"));
+        remote(id,"beforeLLM","afterLLM");
         var session = session(id);
         behavior = req -> { throw new IllegalStateException("service down"); };
         assertTrue(ask(id,session).contains("FAILED"));
@@ -561,12 +546,7 @@ class KeelApplicationTest {
         assertEquals(4,count("t_keel_event WHERE kind='HOOK_FAILED'"));
         assertEquals(0,count("t_keel_event WHERE kind='MODEL_FAILED'"));
         assertTrue(observedLlmInputs.isEmpty());
-        var bad = remote(id,"beforeLLM");
-        bad.put("serviceVersion","2");
-        assertEquals("FAILED",post("releases",bad).path("status").asText());
-        assertEquals(release,registry.requireActiveAgent(id,new ServiceAccess.Caller("one",false)).releaseId());
-        bad.put("hooks",List.of("unknown"));
-        assertEquals(400,post("releases",bad,ADMIN).statusCode());
+
         behavior = req -> HookReply.newBuilder().setAction(TERMINATE).setAnswer("early").build();
         assertTrue(query(id,session,"q").contains("early"));
         assertTrue(observedLlmInputs.isEmpty());
@@ -577,10 +557,10 @@ class KeelApplicationTest {
 
     @Test void hookModificationsUseDefaultModelAndRespectMemoryPolicy() throws Exception {
         String id = create();
-        var body = remote(id,"beforeLLM","beforeMemoryWrite");
-        body.put("config",Map.of("enableMemoryProposals",true));
-        publish(body);
+        remote(id,"onRunStart","beforeLLM","beforeMemoryWrite");
+
         behavior = req -> {
+            if (req.hasOnRunStart()) return KeelHooks.start("",KeelHooks.builtin("propose_memory"));
             if (req.hasBeforeMemoryWrite()) return HookReply.newBuilder().setAction(SKIP).setDiscardProposal(true).build();
             var input = req.getBeforeLlm().getMessages().toBuilder();
             input.addItems(ChatMessage.newBuilder().setRole(ChatMessage.Role.SYSTEM).setContent("instruction"));
@@ -590,7 +570,7 @@ class KeelApplicationTest {
         assertEquals(2,observedLlmInputs.size());
         assertTrue(observedLlmInputs.get(0).toString().contains("instruction"));
         assertTrue(callbacks.stream().anyMatch(c -> c.getBeforeMemoryWrite().hasProposal()));
-        assertNull(memory.listRuns(ServerlessRegistryService.computeScope("u-admin",id),1).get(0).proposal());
+        assertNull(memory.listRuns(AgentRegistry.computeScope("u-admin",id),1).get(0).proposal());
         assertEquals(0,acquisitions.get());
     }
 
@@ -600,15 +580,10 @@ class KeelApplicationTest {
         return req.getContext().getStep() == 0 ? call("lookup","{\"id\":\"E1\"}") : answer("done");
     }
 
-    @Test void toolAuthorizationSurvivesRewriteAndRejectsOldGrantFields() throws Exception {
+    @Test void toolAuthorizationSurvivesRewrite() throws Exception {
         String id = create();
-        var m = remote(id,"beforeLLM","beforeTool","executeTool");
-        var old = lookup();
-        old.put("mcpCode","finance");
-        m.put("tools",List.of(old));
-        assertEquals(400,post("releases",m,ADMIN).statusCode());
-        m.put("tools",List.of(lookup()));
-        publish(m);
+        remote(id,"beforeLLM","beforeTool","executeTool");
+
         String session = session(id);
         behavior = KeelApplicationTest::lookupStep;
         assertTrue(query(id,session,"q").contains("done"));
@@ -624,7 +599,7 @@ class KeelApplicationTest {
 
     @Test void followUpIsANewRunWithOnlyCommittedHistory() throws Exception {
         var id = create();
-        publish(remote(id,"beforeLLM"));
+        remote(id,"beforeLLM");
         var session = session(id);
         behavior = req -> HookReply.newBuilder().setAction(TERMINATE).setAnswer("请提供单号").build();
         assertTrue(query(id,session,"查报销").contains("请提供单号"));
@@ -637,14 +612,14 @@ class KeelApplicationTest {
                 .anyMatch(msg -> msg.getContent().equals("请提供单号")));
     }
 
-    @Test void releaseIsPinnedAndOnlyOneTurnRunsPerSession() throws Exception {
+    @Test void onlyOneTurnRunsPerSessionWhileOtherSessionsCanProceed() throws Exception {
         var id = create();
-        var old = publish(remote(id,"beforeLLM","afterLLM"));
+        remote(id,"beforeLLM","afterLLM");
         String session = session(id);
         var entered = new CountDownLatch(1);
         var proceed = new CountDownLatch(1);
         behavior = req -> {
-            if (!req.hasBeforeLlm()) return pass();
+            if (!req.hasBeforeLlm() || !session.equals(req.getContext().getSessionId())) return pass();
             entered.countDown();
             try { proceed.await(3,TimeUnit.SECONDS); }
             catch (InterruptedException ex) { throw new IllegalStateException(ex); }
@@ -659,28 +634,22 @@ class KeelApplicationTest {
             }
             assertEquals(409,post("agent/ask",Map.of("userId","u-admin","agentId",id,"sessionId",session,"requestId","new",
                     "question","q"),ADMIN).statusCode());
-            publish(Map.of("agentId",id,"config",Map.of("model","default")));
             assertTrue(query(id,session(id),"other").contains("默认回答"));
             assertFalse(first.isDone());
         } finally { proceed.countDown(); }
         assertTrue(first.get().contains("old"));
-        assertEquals(old,callbacks.get(1).getContext().getReleaseId());
-        var rollback = post("releases/"+old+"/rollback",Map.of());
-        assertEquals("READY",rollback.path("status").asText());
-        assertNotEquals(old,rollback.path("releaseId").asText());
+
         assertTrue(query(id,session,"next").contains("old"));
     }
 
     @Test void onlyApprovedOperationsAcquireASandboxAndAlwaysReleaseIt() throws Exception {
         String id = create();
-        var body = remote(id,"beforeLLM","executeTool");
-        body.put("config",Map.of("sandboxShell",true));
-        assertEquals(403,post("releases",body,"service-one").statusCode());
-        publish(body);
+        remote(id,"onRunStart","beforeLLM","executeTool");
+
         String session = session(id);
         for (String script : List.of("unavailable","ok","fail","timeout","wait")) {
             available = !script.equals("unavailable");
-            behavior = req -> switch (req.getContext().getStep()) {
+            behavior = req -> req.hasOnRunStart() ? KeelHooks.start("",lookup(),KeelHooks.builtin("sandbox_shell")) : switch (req.getContext().getStep()) {
                 case 0 -> lookupStep(req);
                 case 1 -> callWithId("sandbox_shell","{\"script\":\""+script+"\"}", "c2");
                 default -> answer("done");
@@ -713,26 +682,23 @@ class KeelApplicationTest {
 
     @Test void hookCannotDowngradeSandboxOrRegisterCrossDepartmentService() throws Exception {
         String id = create();
-        var body = remote(id,"beforeLLM","beforeTool","executeTool");
-        body.put("config",Map.of("sandboxShell",true));
-        publish(body);
-        behavior = req -> req.hasBeforeTool()
+        remote(id,"onRunStart","beforeLLM","beforeTool","executeTool");
+
+        behavior = req -> req.hasOnRunStart() ? KeelHooks.start("",lookup(),KeelHooks.builtin("sandbox_shell"))
+                : req.hasBeforeTool()
                 ? HookReply.newBuilder().setAction(MODIFY).setCall(req.getBeforeTool().toBuilder()
                     .setName("lookup").setArgumentsJson("{\"id\":\"x\"}")).build()
                 : call("sandbox_shell","{\"script\":\"echo test\"}");
         assertTrue(ask(id,session(id)).contains("FAILED"));
         assertEquals(0,acquisitions.get());
         assertFalse(callbacks.stream().anyMatch(HookRequest::hasExecuteTool));
-        var other = post("agents",Map.of("departmentId","two","name","other")).path("agentId").asText();
-        body.put("agentId",other);
-        assertEquals("FAILED",post("releases",body).path("status").asText());
-        body.put("endpoint","untrusted");
-        assertEquals(400,post("releases",body,ADMIN).statusCode());
+        assertEquals(403,post("agents",Map.of("departmentId","two","hookAddress","foo:80"),"service-one").statusCode());
+
     }
 
     @Test void cancellationPropagatesToInFlightHookWithoutInterruptingAnotherRun() throws Exception {
         String id = create();
-        publish(remote(id,"beforeLLM"));
+        remote(id,"beforeLLM");
         String first = session(id), second = session(id);
         var entered = new CountDownLatch(2);
         var cancelled = new CountDownLatch(1);
@@ -764,7 +730,7 @@ class KeelApplicationTest {
 
     @Test void noSideEffectReplayAfterHookDeadline() throws Exception {
         String id = create();
-        publish(remote(id,"beforeLLM","executeTool"));
+        remote(id,"beforeLLM","executeTool");
         behavior = req -> {
             if (!req.hasExecuteTool()) return lookupStep(req);
             var done = new CountDownLatch(1);
@@ -781,7 +747,6 @@ class KeelApplicationTest {
 
     @Test void saturatedPoolRejectsAndCancellingQueuedRunFreesCapacity() throws Exception {
         String id = create();
-        publish(Map.of("agentId",id,"config",Map.of("model","default")));
         String first = session(id), second = session(id);
         int max = executor.getMaximumPoolSize();
         int core = executor.getCorePoolSize();
@@ -829,7 +794,6 @@ class KeelApplicationTest {
 
     @Test void cancellingDuringPersistenceRollsBackTheTurn() throws Exception {
         String id = create();
-        publish(Map.of("agentId",id,"config",Map.of("model","default")));
         String sid = session(id);
         try (var lock = jdbc.getDataSource().getConnection(); var stmt = lock.createStatement()) {
             lock.setAutoCommit(false);
@@ -853,7 +817,6 @@ class KeelApplicationTest {
 
     @Test void slowPersistenceCannotCommitAfterDeadline() throws Exception {
         String id = create();
-        publish(Map.of("agentId",id,"config",Map.of("model","default")));
         String sid = session(id);
         jdbc.execute("CREATE FUNCTION slow_write() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN PERFORM pg_sleep(4); RETURN NEW; END$$");
         jdbc.execute("CREATE TRIGGER slow_save BEFORE INSERT ON t_keel_context_turn FOR EACH ROW EXECUTE FUNCTION slow_write()");
@@ -879,7 +842,6 @@ class KeelApplicationTest {
     @Test void localMemoryAccessIsBoundToTheActiveHook() throws Exception {
         String id = "agt_local";
         jdbc.update("INSERT INTO t_keel_agent(agent_id,name,department_id) VALUES(?,'local','one')",id);
-        publish(Map.of("agentId",id,"localHooks",true));
         String sid = session(id);
         try (var client = KeelClient.local(rpc.getPort(),"service-one")) {
             client.putFact("u-admin",id,sid,0,"language","French");
@@ -897,7 +859,7 @@ class KeelApplicationTest {
 
     @Test void remoteHookReadsMemoryAndPinsDependenciesEvenWhenSkippingDefaultRecall() throws Exception {
         String id = create();
-        publish(remote(id,"beforeRecall","beforeLLM"));
+        remote(id,"beforeRecall","beforeLLM");
         String sid = session(id), other = session(id);
         try (var client = KeelClient.local(rpc.getPort(),"service-one")) {
             client.putItem("u-admin",id,sid,document("notes","[1,2]"));
@@ -933,7 +895,7 @@ class KeelApplicationTest {
 
     @Test void aHookReadCannotRestoreAFactDeletedBeforeDefaultRecall() throws Exception {
         String id = create();
-        publish(remote(id,"beforeRecall"));
+        remote(id,"beforeRecall");
         String sid = session(id), editor = session(id);
         try (var client = KeelClient.local(rpc.getPort(),"service-one")) {
             client.putFact("u-admin",id,sid,0,"unit","old");
@@ -958,8 +920,7 @@ class KeelApplicationTest {
 
     @Test void expiredTurnsAreExcludedFromRecallButRetainTranscriptAndReplay() throws Exception {
         String id = create();
-        publish(Map.of("agentId",id,"config",Map.of("model","default")));
-        String sid = session(id), scope = ServerlessRegistryService.computeScope("u-admin",id);
+        String sid = session(id), scope = AgentRegistry.computeScope("u-admin",id);
         try (var client = KeelClient.local(rpc.getPort(),"service-one")) {
             client.putFact("u-admin",id,sid,0,"unit","km");
             var old = client.execute("u-admin",id,sid,"past","rid");
@@ -980,7 +941,6 @@ class KeelApplicationTest {
 
     @Test void sdkMemoryCrudAndPaginationRespectSessionScopeVersionsAndCutoffs() throws Exception {
         String id = create(), other = create();
-        for (String agent : List.of(id,other)) publish(Map.of("agentId",agent,"config",Map.of("model","default")));
         String sid = session(id), otherSession = session(id);
         jdbc.update("INSERT INTO t_keel_service_access VALUES('two',?,false)",ServiceAccess.hash("service-two"));
         try (var client = KeelClient.local(rpc.getPort(),"service-one");
@@ -1020,7 +980,6 @@ class KeelApplicationTest {
 
     @Test void historyUsesAByteBoundedCursorWithoutSplittingTurns() throws Exception {
         String id = create();
-        publish(Map.of("agentId",id,"config",Map.of("model","default")));
         String s = session(id);
         try (var c = KeelClient.local(rpc.getPort(),"service-one")) {
             for (int i=0; i<20; i++) c.ask("u-admin",id,s,"问".repeat(3998)+i);
@@ -1052,7 +1011,6 @@ class KeelApplicationTest {
 
     @Test void itemsSupportScopedSearchKeysetPagingAndProvenanceWithoutPromptInjection() throws Exception {
         String id = create();
-        publish(Map.of("agentId",id,"config",Map.of("model","default")));
         String a = session(id), b = session(id);
         try (var c = KeelClient.local(rpc.getPort(),"service-one")) {
             var run = c.execute("u-admin",id,a,"first");
@@ -1087,7 +1045,6 @@ class KeelApplicationTest {
 
     @Test void itemVersionsCascadeAcrossKindsAndStaleEditsRollBack() throws Exception {
         String id = create();
-        publish(Map.of("agentId",id,"config",Map.of("model","default")));
         String sid = session(id);
         try (var c = KeelClient.local(rpc.getPort(),"service-one")) {
             var original = document("source","[1,2]");
@@ -1121,7 +1078,6 @@ class KeelApplicationTest {
 
     @Test void independentItemEditsCanBothCommitButOnlyOneWriterWinsForTheSameVersion() throws Exception {
         String id = create();
-        publish(Map.of("agentId",id,"config",Map.of("model","default")));
         var sessions = List.of(session(id),session(id));
         try (var c = KeelClient.local(rpc.getPort(),"service-one")) {
             for (boolean same : List.of(false,true)) {
@@ -1148,7 +1104,6 @@ class KeelApplicationTest {
 
     @Test void invalidDocumentsAndInvalidSearchNeverMutateData() throws Exception {
         String id = create();
-        publish(Map.of("agentId",id,"config",Map.of("model","default")));
         String s = session(id);
         try (var c = KeelClient.local(rpc.getPort(),"service-one")) {
             for (String invalid : List.of("oops","{} []","\""+ "x".repeat(16384)+"\"")) {
@@ -1169,7 +1124,6 @@ class KeelApplicationTest {
         assertNull(local.find("other"));
         BeforeLLMHook hook = (ctx,input) -> answer("conflict");
         assertThrows(IllegalArgumentException.class, () -> KeelHooks.discover(id,hook,hook));
-        var release = publish(Map.of("agentId",id,"localHooks",true));
         configured = false;
         behavior = req -> {
             var span = Span.current().getSpanContext();
@@ -1180,7 +1134,7 @@ class KeelApplicationTest {
         String session = session(id);
         assertTrue(query(id,session,"Q").contains("local via SPI"));
         assertEquals(1,callbacks.size());
-        assertEquals(release,callbacks.get(0).getContext().getReleaseId());
+
         assertEquals(0,count("t_keel_credential"));
         behavior = req -> HookReply.newBuilder().setAction(SKIP).build();
         assertTrue(ask(id,session).contains("FAILED"));
@@ -1190,7 +1144,6 @@ class KeelApplicationTest {
     @Test void aLocalHookClearingTheInterruptCannotContinueACancelledRun() throws Exception {
         String id = "agt_local";
         jdbc.update("INSERT INTO t_keel_agent(agent_id,name,department_id) VALUES(?,'local','one')",id);
-        publish(Map.of("agentId",id,"localHooks",true));
         var entered = new CountDownLatch(1);
         behavior = req -> {
             entered.countDown();
@@ -1212,37 +1165,42 @@ class KeelApplicationTest {
     }
 
     @Test void remoteBindingsUseLogicalServiceNamesAndNeedNoRunningInstance() throws Exception {
-        var id = create();
         String name = "finance-hooks.finance.svc:9443";
-        var binding = Map.of("departmentId","one","hookAddress",name,"serviceVersion","1","token",CALLBACK);
+        var binding = Map.of("departmentId","one","hookAddress",name,"token",CALLBACK);
+        var created = post("agents",Map.of("departmentId","one","hookAddress",name));
+        String id = created.get("agentId").asText();
+        assertEquals(name,registry.requireAgent(id,new ServiceAccess.Caller("one",false)).hookAddress());
+        assertFalse(created.toString().contains(CALLBACK));
+        assertNotNull(session(id));
         assertEquals(200,put("admin/hook-services",binding,ADMIN).statusCode());
-        String release = publish(Map.of("agentId",id,"hookAddress",name,"serviceVersion","1"));
-        var manifest = jdbc.queryForObject("SELECT manifest FROM t_keel_release WHERE release_id=?",String.class,release);
-        assertEquals(name,json.readTree(manifest).path("hookAddress").asText());
-        assertFalse(manifest.contains(CALLBACK));
+
         for (String target : List.of("10.2.3.4:9443","0.0.0.0:80","https://finance:443","finance:70000","a:80,b:80")) {
             var invalid = new HashMap<>(binding);
             invalid.put("hookAddress",target);
             assertEquals(400,put("admin/hook-services",invalid,ADMIN).statusCode(),target);
             invalid.remove("token");
-            invalid.remove("departmentId");
-            invalid.put("agentId",id);
-            assertEquals(400,post("releases",invalid,ADMIN).statusCode(),target);
+            assertEquals(400,post("agents",invalid,ADMIN).statusCode(),target);
+
         }
     }
 
-    @Test void remoteDiscoversOnlyOncePerRunAndRefreshesWithoutPublication() throws Exception {
+    @Test void remoteDiscoversOnlyOncePerRunAndRefreshesOnNextQuery() throws Exception {
         var probes = new AtomicInteger();
         var calls = new AtomicInteger();
         String id = create();
         var service = new HooksGrpc.HooksImplBase() {
             @Override public void describe(Probe p, io.grpc.stub.StreamObserver<Capabilities> out) {
                 var capabilities = Capabilities.newBuilder().setContractVersion("v1");
-                if (probes.incrementAndGet() == 1) capabilities.addHooks("beforeLLM");
+                if (probes.incrementAndGet() == 1) capabilities.addHooks("onRunStart").addHooks("beforeLLM");
                 out.onNext(capabilities.build());
                 out.onCompleted();
             }
             @Override public void invoke(HookRequest req, io.grpc.stub.StreamObserver<HookReply> out) {
+                if (req.hasOnRunStart()) {
+                    out.onNext(KeelHooks.start("",KeelHooks.builtin("propose_memory")));
+                    out.onCompleted();
+                    return;
+                }
                 assertTrue(req.hasBeforeLlm());
                 calls.incrementAndGet();
                 var step = req.getContext().getStep();
@@ -1260,11 +1218,8 @@ class KeelApplicationTest {
                     }
                 }).build().start();
         try {
-            var body = target(id,server.getPort());
-            body.put("config",Map.of("enableMemoryProposals",true,"model","default"));
-            var release = publish(body);
-            var manifest = jdbc.queryForObject("SELECT manifest FROM t_keel_release WHERE release_id=?",String.class,release);
-            assertFalse(json.readTree(manifest).has("hooks"));
+            target(id,server.getPort());
+
             var sid = session(id);
             assertEquals(0,probes.get());
             assertTrue(query(id,sid,"记住币种港元").contains("three steps"));
@@ -1288,41 +1243,34 @@ class KeelApplicationTest {
                 return HookReply.newBuilder().setAction(MODIFY).setAnswer(text+" second").build();
             }
         });
-        department = new HookService(both,0,"1",CALLBACK,null,null);
-        for (var agent : List.of(a,unknown)) publish(target(agent,department.port()));
+        department = new HookService(both,0,CALLBACK,null,null);
+        for (var agent : List.of(a,unknown)) target(agent,department.port());
         assertTrue(query(a,session(a),"q").contains("first"));
         String address = "127.0.0.1:" + department.port();
         var binding = new HashMap<>(Map.of("departmentId","two","hookAddress",address,
-                "serviceVersion","1","token",UUID.randomUUID().toString()));
+                "token",UUID.randomUUID().toString()));
         assertEquals(200,put("admin/hook-services",binding,ADMIN).statusCode());
-        publish(Map.of("agentId",b,"hookAddress",address,"serviceVersion","1"));
+        jdbc.update("UPDATE t_keel_agent SET hook_address=? WHERE agent_id=?",address,b);
         String sid = session(b);
         assertTrue(ask(b,sid).contains("UNAUTHENTICATED"));
         binding.put("token",CALLBACK);
         assertEquals(200,put("admin/hook-services",binding,ADMIN).statusCode());
         assertTrue(query(b,sid,"q").contains("默认回答 second"));
-        binding.put("serviceVersion","2");
-        assertEquals(200,put("admin/hook-services",binding,ADMIN).statusCode());
-        publish(Map.of("agentId",b,"hookAddress",address,"serviceVersion","2"));
-        assertTrue(ask(b,sid).contains("FAILED_PRECONDITION"));
+
         assertTrue(query(a,session(a),"q").contains("first"));
         assertTrue(ask(unknown,session(unknown)).contains("FAILED"));
-        var body = target(a,department.port());
-        body.put("tools",List.of(lookup()));
-        publish(body);
-        assertTrue(ask(a,session(a)).contains("FAILED"));
+
         assertEquals(1,observedLlmInputs.size());
     }
 
     @Test void serviceCredentialsScopeDepartmentsWithoutLookingUpEmployees() throws Exception {
         var id = create();
-        publish(remote(id,"beforeLLM"));
+        remote(id,"beforeLLM");
         behavior = req -> answer(req.getContext().getUserId());
         var response = put("admin/departments/one/token",Map.of(),ADMIN);
         String token = json.readTree(response.body()).path("data").path("token").asText();
         assertEquals(403, post("agents",Map.of("departmentId","one","name","x"),token).statusCode());
         var other = post("agents",Map.of("departmentId","two","name","x")).path("agentId").asText();
-        publish(Map.of("agentId",other,"config",Map.of("model","default")));
         try (var client = KeelClient.local(rpc.getPort(),token);
              var wrong = KeelClient.local(rpc.getPort(),CALLBACK)) {
             assertThrows(StatusRuntimeException.class, () -> wrong.createSession("u",id));
@@ -1335,7 +1283,7 @@ class KeelApplicationTest {
             put("admin/departments/one/token",Map.of(),ADMIN);
             assertThrows(StatusRuntimeException.class, () -> client.createSession(user,id));
         }
-        assertEquals(200,put("admin/hook-services",Map.of("departmentId","one","serviceVersion","1",
+        assertEquals(200,put("admin/hook-services",Map.of("departmentId","one",
                 "hookAddress","127.0.0.1:"+department.port(),"token",UUID.randomUUID().toString()),ADMIN).statusCode());
         assertTrue(ask(id,session(id)).contains("UNAUTHENTICATED"));
         assertEquals(1,callbacks.size());
@@ -1344,7 +1292,7 @@ class KeelApplicationTest {
 
     @Test void repeatingAToolIdInAnotherStepNeverExecutesItTwice() throws Exception {
         var id = create();
-        publish(remote(id,"beforeLLM","executeTool"));
+        remote(id,"beforeLLM","executeTool");
         behavior = req -> req.hasExecuteTool() ? KeelHooks.toolResult("done") : call("lookup","{\"id\":\"E1\"}");
         assertTrue(ask(id,session(id)).contains("FAILED"));
         assertEquals(1,callbacks.stream().filter(HookRequest::hasExecuteTool).count());
@@ -1352,7 +1300,7 @@ class KeelApplicationTest {
 
     @Test void eventStorageFailureDoesNotRollBackTurnsOrLockTheSession() throws Exception {
         var id = create();
-        publish(remote(id,"beforeLLM"));
+        remote(id,"beforeLLM");
         String sid = session(id);
         jdbc.execute("ALTER TABLE t_keel_event ADD CONSTRAINT reject_events CHECK(false) NOT VALID");
         try {
@@ -1370,7 +1318,6 @@ class KeelApplicationTest {
 
     @Test void expiryOnlyReclaimsOverdueRuns() throws Exception {
         var id = create();
-        publish(Map.of("agentId",id,"config",Map.of("model","default")));
         var session = session(id);
         query(id,session,"old");
         jdbc.update("UPDATE t_keel_run SET status='RUNNING',deadline_at=now()+interval '1 minute'");
@@ -1387,12 +1334,12 @@ class KeelApplicationTest {
         var configuration = org.springframework.boot.autoconfigure.AutoConfigurations.of(HookAutoConfiguration.class);
         new org.springframework.boot.test.context.runner.ApplicationContextRunner()
                 .withConfiguration(configuration)
-                .withPropertyValues("keel.hooks.agent-id="+id,"keel.hooks.port=0","keel.hooks.token="+CALLBACK,
-                        "keel.hooks.version=1")
+                .withPropertyValues("keel.hooks.agent-id="+id,"keel.hooks.port=0","keel.hooks.token="+CALLBACK)
+
                 .withBean(BeforeLLMHook.class, () -> (ctx, input) -> KeelHooks.answer("auto-configured"))
                 .run(application -> {
                     var service = application.getBean(HookService.class);
-                    publish(target(id,service.port()));
+                    target(id,service.port());
                     assertTrue(query(id,session(id),"hello").contains("auto-configured"));
                 });
         assertTrue(ask(id,session(id)).contains("FAILED"));
@@ -1401,7 +1348,6 @@ class KeelApplicationTest {
 
     @Test void concurrentSessionsNeverShareShortTermMessages() throws Exception {
         String id = create();
-        publish(Map.of("agentId",id,"config",Map.of("model","default")));
         var tasks = new ArrayList<CompletableFuture<Void>>();
         for (int i=0;i<12;i++) {
             String sid = session(id);
@@ -1446,8 +1392,7 @@ class KeelApplicationTest {
 
     @Test void twoSessionsCanRecallAndCommitWhileALongTermWriterIsBlocked() throws Exception {
         String id = create();
-        publish(Map.of("agentId",id,"config",Map.of("model","default")));
-        String scope = ServerlessRegistryService.computeScope("u-admin",id);
+        String scope = AgentRegistry.computeScope("u-admin",id);
         memory.change(scope,new MemoryStore.Change(0L,"field","visible"));
         String a = session(id), b = session(id);
         try (var conn = jdbc.getDataSource().getConnection(); var stmt = conn.createStatement()) {
@@ -1465,10 +1410,9 @@ class KeelApplicationTest {
 
     @Test void staleCompletionRemainsAuditableButCannotRestoreDeletedFactsOrConfirmAProposal() throws Exception {
         String id = create();
-        var body = remote(id,"beforeLLM","beforeMemoryWrite");
-        body.put("config",Map.of("enableMemoryProposals",true));
-        publish(body);
-        String session = session(id), scope = ServerlessRegistryService.computeScope("u-admin",id);
+        remote(id,"beforeLLM","beforeMemoryWrite");
+
+        String session = session(id), scope = AgentRegistry.computeScope("u-admin",id);
         memory.change(scope,new MemoryStore.Change(0L,"secret","old-value"));
         behavior = req -> {
             if (req.hasBeforeMemoryWrite()) return HookReply.newBuilder().setAction(MODIFY)
@@ -1493,10 +1437,9 @@ class KeelApplicationTest {
 
     @Test void memoryHooksAreOrderedOncePerRunAndReplayIsReadOnly() throws Exception {
         String id = create();
-        var release = remote(id,"beforeRecall","afterRecall","beforeLLM","onRunFinish","beforeMemoryWrite");
-        release.put("config",Map.of("enableMemoryProposals",true));
-        publish(release);
-        String sid = session(id), scope = ServerlessRegistryService.computeScope("u-admin",id);
+        remote(id,"beforeRecall","afterRecall","beforeLLM","onRunFinish","beforeMemoryWrite");
+
+        String sid = session(id), scope = AgentRegistry.computeScope("u-admin",id);
         memory.change(scope,new MemoryStore.Change(0L,"language","French"));
         behavior = req -> switch (req.getInputCase()) {
             case AFTER_RECALL -> HookReply.newBuilder().setAction(MODIFY)
@@ -1521,10 +1464,10 @@ class KeelApplicationTest {
         assertEquals(Map.of("language","French"),memory.memory(scope).facts());
     }
 
-    @Test void earlyAnswersKeepTheReadBasisAndDisabledProposalsFailClosed() throws Exception {
+    @Test void earlyAnswersKeepTheReadBasisAndHookProposalsRequireVerbatimEvidence() throws Exception {
         String id = create();
-        publish(remote(id,"beforeRecall","afterRecall","beforeMemoryWrite"));
-        String sid = session(id), scope = ServerlessRegistryService.computeScope("u-admin",id);
+        remote(id,"beforeRecall","afterRecall","beforeMemoryWrite");
+        String sid = session(id), scope = AgentRegistry.computeScope("u-admin",id);
         memory.change(scope,new MemoryStore.Change(0L,"language","French"));
         behavior = req -> req.hasBeforeMemoryWrite() ? pass()
                 : HookReply.newBuilder().setAction(TERMINATE).setAnswer("early").build();
@@ -1541,15 +1484,18 @@ class KeelApplicationTest {
         behavior = req -> req.hasBeforeMemoryWrite() ? HookReply.newBuilder().setAction(MODIFY)
                 .setProposal(Proposal.newBuilder().setKey("currency").setValue("USD")).build() : pass();
         try (var client = KeelClient.local(rpc.getPort(),ADMIN)) {
-            assertEquals(RunStatus.FAILED,client.execute("u-admin",id,sid,"currency USD").getStatus());
+            assertEquals(RunStatus.FAILED,client.execute("u-admin",id,sid,"currency EUR").getStatus());
+            assertEquals(RunStatus.SUCCESS,client.execute("u-admin",id,sid,"currency USD").getStatus());
         }
-        assertEquals(2,count("t_keel_context_turn"));
+        assertEquals(3,count("t_keel_context_turn"));
+        assertEquals(1,memory.pending(scope,2).size());
+        assertTrue(memory.memory(scope).facts().isEmpty());
     }
 
     @Test void skippedRecallStillInheritsOnlyDependenciesFromSelectedHistory() throws Exception {
         String id = create();
-        publish(remote(id,"beforeRecall","beforeLLM"));
-        String a = session(id), b = session(id), scope = ServerlessRegistryService.computeScope("u-admin",id);
+        remote(id,"beforeRecall","beforeLLM");
+        String a = session(id), b = session(id), scope = AgentRegistry.computeScope("u-admin",id);
         memory.change(scope,new MemoryStore.Change(0L,"field","visible"));
         behavior = req -> req.hasBeforeLlm() ? answer("dependent") : pass();
         query(id,a,"use memory");
@@ -1566,8 +1512,9 @@ class KeelApplicationTest {
 
     @Test void proposedFactsRequireACommittedTurnAndAreConfirmedOnlyOnce() throws Exception {
         String id = create();
-        publish(Map.of("agentId",id,"config",Map.of("model","default","enableMemoryProposals",true)));
-        String a = session(id), b = session(id), scope = ServerlessRegistryService.computeScope("u-admin",id);
+        remote(id,"onRunStart");
+        behavior = req -> KeelHooks.start("",KeelHooks.builtin("propose_memory"));
+        String a = session(id), b = session(id), scope = AgentRegistry.computeScope("u-admin",id);
         query(id,a,"请记住币种港元");
         var proposal = memory.listRuns(scope,1).get(0);
         assertNotNull(proposal.proposal());
@@ -1589,7 +1536,7 @@ class KeelApplicationTest {
 
     @Test void defaultModelBudgetAppliesOnlyAfterTheCustomModelDecision() throws Exception {
         String id = create();
-        publish(remote(id,"beforeLLM","executeTool"));
+        remote(id,"beforeLLM","executeTool");
         String large = "X".repeat(66_000);
         behavior = req -> req.hasExecuteTool() ? KeelHooks.toolResult(large) : lookupStep(req);
         assertTrue(query(id,session(id),"custom").contains("done"));
@@ -1601,44 +1548,53 @@ class KeelApplicationTest {
         assertTrue(observedLlmInputs.isEmpty());
     }
 
-    @Test void aPublishedToolIsPinnedButAgentDisableStillStopsDispatch() throws Exception {
+    @Test void instructionAndToolsAreDecidedForEveryRequestEvenInTheSameSession() throws Exception {
         String id = create();
-        var body = remote(id,"beforeLLM","beforeTool","executeTool");
-        String old = publish(body), session = session(id);
-        behavior = req -> {
-            if (req.hasBeforeTool()) {
-                try { publish(Map.of("agentId",id,"config",Map.of("model","default"))); }
-                catch (Exception e) { throw new CompletionException(e); }
-            }
-            return lookupStep(req);
-        };
-        assertTrue(query(id,session,"first").contains("done"));
-        assertTrue(callbacks.stream().allMatch(req -> req.getContext().getReleaseId().equals(old)));
-        assertTrue(query(id,session,"second").contains("默认回答"));
-        publish(body);
-        behavior = req -> {
-            if (req.hasBeforeTool()) registry.setAgentStatus(id,"DISABLED","admin");
-            return lookupStep(req);
-        };
-        assertTrue(ask(id,session).contains("FAILED"));
+        remote(id,"onRunStart","beforeLLM","executeTool");
+        var sid = session(id);
+        behavior = req -> req.hasOnRunStart()
+                ? (req.getOnRunStart().getQuery().equals("first") ? KeelHooks.start("one-time",lookup()) : pass())
+                : lookupStep(req);
+        assertTrue(query(id,sid,"first").contains("done"));
+        assertTrue(ask(id,sid).contains("FAILED"));
+        var inputs = callbacks.stream().filter(HookRequest::hasBeforeLlm).map(HookRequest::getBeforeLlm).toList();
+        assertEquals("lookup",inputs.get(0).getTools(0).getName());
+        assertEquals("one-time",inputs.get(0).getMessages().getItems(0).getContent());
+        assertEquals(0,inputs.get(2).getToolsCount());
+        assertFalse(inputs.get(2).toString().contains("one-time"));
         assertEquals(1,callbacks.stream().filter(HookRequest::hasExecuteTool).count());
+        assertEquals(1,count("t_keel_event WHERE kind='TOOL_DENIED'"));
     }
 
-    @Test void departmentsCannotPublishLocalHooksAndAdminMustBindAnImplementation() throws Exception {
+    @Test void invalidRuntimeToolDeclarationsStopBeforeInference() throws Exception {
         String id = create();
-        var release = publish(Map.of("agentId",id,"config",Map.of("model","default")));
-        var body = Map.of("agentId",id,"localHooks",true);
-        assertEquals(403,post("releases",body,"service-one").statusCode());
-        assertEquals("FAILED",post("releases",body).path("status").asText());
-        assertEquals(release,registry.requireActiveAgent(id,new ServiceAccess.Caller("one",true)).releaseId());
-        jdbc.update("INSERT INTO t_keel_agent(agent_id,name,department_id) VALUES('agt_local','local','one')");
-        assertEquals("FAILED",post("releases",Map.of("agentId","agt_local","localHooks",true,
-                "tools",List.of(lookup()))).path("status").asText());
+        remote(id,"onRunStart","executeTool");
+        for (var invalid : List.of(KeelHooks.start("",lookup(),lookup()),
+                KeelHooks.start("",KeelHooks.tool("missing","description","{\"type\":\"object\",\"properties\":{}}")),
+                KeelHooks.start("",KeelHooks.tool("lookup","description","{}")),
+                KeelHooks.start("",KeelHooks.tool("sandbox_shell","override","{}")))) {
+            behavior = req -> invalid;
+            assertTrue(ask(id,session(id)).contains("FAILED"));
+        }
+        assertTrue(observedLlmInputs.isEmpty());
+        assertEquals(0,acquisitions.get());
+    }
+
+    @Test void registrationAcceptsOnlyIdentityAndRouting() throws Exception {
+        for (String field : List.of("config","hooks","tools","status","serviceVersion","localHooks")) {
+            assertEquals(400,post("agents",Map.of("departmentId","one",field,"x"),ADMIN).statusCode());
+        }
+        var created = post("agents",Map.of("departmentId","one"));
+        var id = created.get("agentId").asText();
+        assertEquals(1,created.size());
+        assertTrue(query(id,session(id),"default").contains("默认回答"));
+        assertEquals(404,post("releases",Map.of("agentId",id),ADMIN).statusCode());
+        assertEquals(404,post("agents/"+id+"/unpublish",Map.of(),ADMIN).statusCode());
     }
 
     @Test void sdkReplaysTypedResultsWithTheSameTraceAndReportsFailures() throws Exception {
         String id = create();
-        publish(remote(id,"beforeLLM"));
+        remote(id,"beforeLLM");
         String sid = session(id);
         behavior = req -> answer(req.getContext().getRequestId());
         try (var client = KeelClient.local(rpc.getPort(),"service-one")) {
@@ -1664,7 +1620,7 @@ class KeelApplicationTest {
 
     @Test void grpcCancelIsDepartmentScopedAndIdempotent() throws Exception {
         String id = create();
-        publish(remote(id,"beforeLLM"));
+        remote(id,"beforeLLM");
         String sid = session(id);
         jdbc.update("INSERT INTO t_keel_service_access VALUES('two',?,false)",ServiceAccess.hash("other"));
         var release = new CountDownLatch(1);
@@ -1693,7 +1649,7 @@ class KeelApplicationTest {
 
     @Test void finalizeAnswerRunsBeforeCommitAndCannotReportSuccess() throws Exception {
         String id = create();
-        publish(remote(id,"onRunFinish","beforeMemoryWrite"));
+        remote(id,"onRunFinish","beforeMemoryWrite");
         behavior = req -> req.hasOnRunFinish()
                 ? HookReply.newBuilder().setAction(MODIFY).setAnswer("prepared").build() : pass();
         jdbc.execute("ALTER TABLE t_keel_context_turn ADD CONSTRAINT reject_commit CHECK(false) NOT VALID");

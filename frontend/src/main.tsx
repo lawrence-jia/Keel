@@ -14,4 +14,4 @@ createRoot(document.getElementById('root')!).render(
     </QueryClientProvider>
   </BrowserRouter>,
 )
-import './ui/publish.css'
+import './features/access/access.css'

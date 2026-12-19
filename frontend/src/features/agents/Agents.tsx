@@ -6,18 +6,18 @@ import {
   ChevronLeft,
   Search,
   Plus,
-  Rocket,
+  Network,
   Layers3,
-  History,
-  Wrench,
   Terminal,
-  SlidersHorizontal,
+  KeyRound,
+  MessagesSquare,
 } from 'lucide-react'
-import { agentLabels, agentState, binding, type Registry, type Agent, registry } from '../../api/types'
-import { api, date, enc, refresh, verifyBinding } from '../../api/http'
-import { Action, Title, Id, Badge, Dialog, ErrorText, Empty, Emblem } from '../../ui/Common'
+import { type Registry, type Agent, registry } from '../../api/types'
+import { api, date, enc, refresh } from '../../api/http'
+import { Title, Id, Dialog, ErrorText, Empty, Emblem } from '../../ui/Common'
+import { AddressField, AccessDialog } from '../access/Access'
+import { SessionDialog } from '../runs/Session'
 import Trial from './Trial'
-import { Declarations } from '../tools/Tools'
 
 function Register({ close, departments }: { close: () => void; departments: string[] }) {
   const [busy, setBusy] = useState(false),
@@ -27,9 +27,9 @@ function Register({ close, departments }: { close: () => void; departments: stri
     e.preventDefault()
     if (busy) return
     const body = Object.fromEntries(
-      [...new FormData(e.currentTarget)].map(([k, v]) => [k, String(v).trim()]),
+      [...new FormData(e.currentTarget)].map(([k, v]) => [k, String(v).trim()]).filter(([, v]) => v),
     )
-    if (!body.name || !body.departmentId) return fail('请填写名称和部门 ID。')
+    if (!body.departmentId) return fail('请填写部门 ID。')
     setBusy(true)
     try {
       const created = await api<{ agentId: string }>('/agents', 'POST', body)
@@ -44,8 +44,8 @@ function Register({ close, departments }: { close: () => void; departments: stri
     <Dialog title="注册 Agent" close={() => !busy && close()}>
       <form className="stack" onSubmit={submit}>
         <label>
-          名称
-          <input autoFocus name="name" required maxLength={128} placeholder="填写便于识别的名称" />
+          名称（可选）
+          <input autoFocus name="name" maxLength={128} placeholder="填写便于识别的名称" />
         </label>
         <label>
           所属部门 ID
@@ -68,7 +68,8 @@ function Register({ close, departments }: { close: () => void; departments: stri
           描述（可选）
           <textarea name="description" maxLength={500} placeholder="说明用途和使用范围" />
         </label>
-        <p>注册后将分配独立 ID。请核对部门归属，完成版本发布后才可调用。</p>
+        <AddressField optional />
+        <p>仅跨进程调用需要地址。留空时按 Agent ID 查找本地 Hook，缺省节点沿用基座默认流程。</p>
         <ErrorText value={error} />
         <div className="row end">
           <button type="button" disabled={busy} onClick={close}>
@@ -88,18 +89,22 @@ export function Agents({ data }: { data: Registry }) {
     [register, show] = useState(false)
   const search = params.get('q') || '',
     dept = params.get('department') || '',
-    state = params.get('state') || ''
+    route = params.get('route') || ''
   const departments = [...new Set(data.agents.map((a) => a.departmentId).filter(Boolean))].sort()
   const items = data.agents.filter(
     (a) =>
       (!dept || a.departmentId === dept) &&
-      [a.name, a.agentId, a.departmentId].some((s) =>
+      [a.name, a.agentId, a.departmentId, a.hookAddress].some((s) =>
         s?.toLowerCase().includes(search.trim().toLowerCase()),
       ),
   )
-  const filtered = items
-    .filter((a) => !state || agentState(a) === state)
-    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+  const routes = [
+    ['', '全部'],
+    ['local', '本地'],
+    ['remote', '远程'],
+  ]
+  const matches = (a: Agent, key: string) => !key || (a.hookAddress ? 'remote' : 'local') === key
+  const filtered = items.filter((a) => matches(a, route))
   const size = 10,
     pages = Math.max(1, Math.ceil(filtered.length / size)),
     page = Math.min(pages, Math.max(1, parseInt(params.get('page') || '1', 10) || 1))
@@ -110,11 +115,9 @@ export function Agents({ data }: { data: Registry }) {
     else next.delete(key)
     update(next, { replace: true })
   }
-  const states = ['', 'ready', 'draft', 'disabled']
-  if (state === 'offline' || data.agents.some((a) => agentState(a) === 'offline')) states.push('offline')
   return (
     <>
-      <Title title="Agent 目录" note="管理各部门的 Agent、发布版本与接入方式。">
+      <Title title="Agent 目录" note="查看部门归属和回调地址，打开 Agent 验证实际调用。">
         {data.agents.length > 0 && (
           <button className="primary" onClick={() => show(true)}>
             <Plus />
@@ -126,20 +129,20 @@ export function Agents({ data }: { data: Registry }) {
       {!data.agents.length ? (
         <section className="panel onboarding">
           <h2>接入第一个 Agent</h2>
-          <p>只需名称和部门 ID，就能开始注册。</p>
+          <p>填写部门 ID 后即可获得 Agent ID。</p>
           <ol>
             <li>
               <Plus />
               <div>
                 <h3>申请 ID</h3>
-                <p>由 Keel 分配唯一的 Agent ID。</p>
+                <p>登记部门，按需填写服务地址。</p>
               </div>
             </li>
             <li>
-              <Rocket />
+              <Network />
               <div>
-                <h3>发布版本</h3>
-                <p>选择模型接入方式和工具。</p>
+                <h3>按需扩展</h3>
+                <p>SDK 在每次运行时提供业务 Hook。</p>
               </div>
             </li>
             <li>
@@ -158,11 +161,11 @@ export function Agents({ data }: { data: Registry }) {
       ) : (
         <section className="panel directory">
           <div className="table-tools">
-            <div className="tabs" aria-label="按状态筛选">
-              {states.map((s) => (
-                <button key={s} aria-pressed={s === state} onClick={() => filter('state', s)}>
-                  {s ? agentLabels[s as keyof typeof agentLabels] : '全部'}
-                  <span>{items.filter((a) => !s || agentState(a) === s).length}</span>
+            <div className="tabs" aria-label="按调用方式筛选">
+              {routes.map(([key, label]) => (
+                <button key={key} aria-pressed={key === route} onClick={() => filter('route', key)}>
+                  {label}
+                  <span>{items.filter((a) => matches(a, key)).length}</span>
                 </button>
               ))}
             </div>
@@ -171,7 +174,7 @@ export function Agents({ data }: { data: Registry }) {
                 <Search />
                 <input
                   type="search"
-                  placeholder="搜索名称、ID 或部门"
+                  placeholder="搜索名称、ID、部门或地址"
                   aria-label="搜索 Agent"
                   value={search}
                   onChange={(e) => filter('q', e.target.value)}
@@ -196,9 +199,9 @@ export function Agents({ data }: { data: Registry }) {
                   <tr>
                     <th>Agent 名称 / ID</th>
                     <th>所属部门</th>
-                    <th>状态</th>
-                    <th>接入方式</th>
-                    <th>最近更新</th>
+                    <th>调用方式</th>
+                    <th>回调地址</th>
+                    <th>注册时间</th>
                     <th aria-label="详情" />
                   </tr>
                 </thead>
@@ -220,10 +223,12 @@ export function Agents({ data }: { data: Registry }) {
                       </td>
                       <td>{a.departmentId || '—'}</td>
                       <td>
-                        <Badge agent={a} />
+                        <span className="route-kind">{a.hookAddress ? '远程 Hook' : '本地'}</span>
                       </td>
-                      <td>{binding(a.manifest)}</td>
-                      <td title={a.updatedAt}>{date(a.updatedAt)}</td>
+                      <td className="host" title={a.hookAddress || undefined}>
+                        {a.hookAddress || '—'}
+                      </td>
+                      <td title={a.createdAt}>{date(a.createdAt)}</td>
                       <td>
                         <ChevronRight />
                       </td>
@@ -286,175 +291,95 @@ export function Detail({ data }: { data: Registry }) {
   )
 }
 function AgentDetail({ a, data }: { a: Agent; data: Registry }) {
-  const m = a.manifest,
-    base = '/agents/' + enc(a.agentId),
-    enabled = a.status === 'ENABLED'
-  const { state } = useLocation()
-  const [tab, select] = useState(state?.trial ? 'trial' : 'config')
-  const releases = data.auditLogs.filter(
-    (l) => l.targetType === 'RELEASE' && l.action === 'ACTIVATE' && l.detail === a.agentId,
-  )
+  const [credentials, show] = useState(false)
+  const [session, open] = useState('')
+  const recent = data.recentSessions.filter((s) => s.agentId === a.agentId).slice(0, 3)
   return (
     <>
-      <div className="row split title">
-        <div className="agent-cell big">
-          <Emblem name={a.name} />
-          <div>
-            <div className="row">
-              <h1>{a.name}</h1>
-              <Badge agent={a} />
-            </div>
-            <Id value={a.agentId} />
-          </div>
-        </div>
-        <div className="row">
-          <Action
-            danger={enabled}
-            details={
-              enabled
-                ? '停用「' + a.name + '」后将拒绝新调用。当前版本绑定会保留。'
-                : '重新启用「' + a.name + '」。只有就绪版本可被调用。'
-            }
-            run={() =>
-              api('/admin' + base + '/status', 'PATCH', { status: enabled ? 'DISABLED' : 'ENABLED' })
-            }
-          >
-            {enabled ? '停用' : '启用'}
-          </Action>
-          <Link className="button primary" to={base + '/releases/new'}>
-            <Rocket />
-            {a.releaseId ? '发布新版本' : '发布首个版本'}
-          </Link>
+      <div className="agent-cell big title">
+        <Emblem name={a.name} />
+        <div>
+          <h1>{a.name}</h1>
+          <Id value={a.agentId} />
         </div>
       </div>
       <div className="columns detail">
-        <section className="panel card">
-          <h2>
-            <Layers3 />
-            基本信息
-          </h2>
-          <dl className="facts">
-            <dt>所属部门</dt>
-            <dd>
-              <Link title="管理部门接入" to="/access" state={{ departmentId: a.departmentId }}>
-                {a.departmentId}
-              </Link>
-            </dd>
-            <dt>更新时间</dt>
-            <dd>{date(a.updatedAt)}</dd>
-            <dt>描述</dt>
-            <dd>{a.description || '暂无描述'}</dd>
-            <dt>版本绑定</dt>
-            <dd>
-              {!a.releaseId ? (
-                '未绑定'
-              ) : (
-                <Link className="version-link" title={a.releaseId} to={'/releases/' + enc(a.releaseId)}>
-                  <code>
-                    {a.releaseId.slice(0, 10)}…{a.releaseId.slice(-6)}
-                  </code>
-                  <ChevronRight />
+        <div className="stack">
+          <section className="panel card">
+            <h2>
+              <Layers3 />
+              注册信息
+            </h2>
+            <dl className="facts">
+              <dt>所属部门</dt>
+              <dd>
+                <Link to="/access" state={{ departmentId: a.departmentId }}>
+                  {a.departmentId}
                 </Link>
+              </dd>
+              <dt>注册时间</dt>
+              <dd>{date(a.createdAt)}</dd>
+              {a.description && (
+                <>
+                  <dt>描述</dt>
+                  <dd>{a.description}</dd>
+                </>
               )}
-            </dd>
-            <dt>接入方式</dt>
-            <dd>{binding(m)}</dd>
-            {m?.hookAddress && (
-              <>
-                <dt>服务地址</dt>
-                <dd>{m.hookAddress}</dd>
-                <dt>服务版本</dt>
-                <dd>{m.serviceVersion}</dd>
-              </>
+              <dt>调用方式</dt>
+              <dd>{a.hookAddress ? '远程 Hook' : '本地'}</dd>
+              {a.hookAddress && (
+                <>
+                  <dt>回调地址</dt>
+                  <dd>{a.hookAddress}</dd>
+                </>
+              )}
+            </dl>
+            {a.hookAddress && (
+              <button onClick={() => show(true)}>
+                <KeyRound />
+                配置回调凭证
+              </button>
             )}
-          </dl>
-          {a.releaseId && (
-            <Action
-              danger
-              details={'下线「' + a.name + '」的当前版本后将无法发起新调用，历史记录保留。'}
-              run={async () => {
-                await verifyBinding(a.agentId, a.releaseId)
-                return api(base + '/unpublish', 'POST')
-              }}
-            >
-              下线版本
-            </Action>
-          )}
-        </section>
-        <section className="panel">
-          <div className="tabs inset">
-            <button aria-pressed={tab === 'config'} onClick={() => select('config')}>
-              <SlidersHorizontal />
-              当前配置
-            </button>
-            <button aria-pressed={tab === 'trial'} onClick={() => select('trial')}>
-              <Terminal />
-              调用验证
-            </button>
-            <button aria-pressed={tab === 'history'} onClick={() => select('history')}>
-              <History />
-              版本记录
-            </button>
-          </div>
-          <div className="card" hidden={tab !== 'config'}>
-            {!m ? (
-              <Empty title={a.releaseId ? '当前版本未就绪' : '等待首次发布'}>
-                <p>发布配置后，可在此核对工具并发起调用。</p>
-              </Empty>
-            ) : (
-              <>
-                <dl className="facts">
-                  <dt>模型调用</dt>
-                  <dd>
-                    {m.localHooks || m.hookAddress ? '由 Hook 接管或沿用基座模型' : '基座默认模型'}
-                  </dd>
-                  <dt>循环上限</dt>
-                  <dd>{a.maxToolSteps} 步</dd>
-                  <dt>记忆提案</dt>
-                  <dd>{m.config.enableMemoryProposals ? '开启' : '关闭'}</dd>
-                  <dt>脚本沙箱</dt>
-                  <dd>{m.config.sandboxShell ? '开启' : '关闭'}</dd>
-                </dl>
-                <h3>系统提示词</h3>
-                <pre className="snippet">{m.config.systemPrompt || '未设置'}</pre>
-                <h3>
-                  <Wrench />
-                  工具声明
-                </h3>
-                <Declarations manifest={m} />
-              </>
-            )}
-          </div>
-          {tab === 'history' && (
-            <div className="card stack">
-              <p>最近 100 条审计中的成功发布。更早的版本可在「版本发布」中按发布 ID 查询。</p>
-              {releases.map((l) => (
-                <div className="row split item" key={l.id}>
+            <p className="discovery">
+              {a.hookAddress
+                ? '每轮先发现远程能力。回调失败时终止本轮，可在运行事件中查看原因。'
+                : '每轮按 Agent ID 查找同 JVM 实现。未实现的节点沿用默认流程。'}
+            </p>
+          </section>
+          {!!recent.length && (
+            <section className="panel card">
+              <h2>
+                <MessagesSquare />
+                最近会话
+              </h2>
+              {recent.map((s) => (
+                <div className="row split item" key={s.conversationId}>
                   <div>
-                    <Link to={'/releases/' + enc(l.targetId)}>
-                      <code>{l.targetId}</code>
-                    </Link>
-                    <small>
-                      {l.actor} · {date(l.createTime)}
-                    </small>
+                    <strong>{s.userId}</strong>
+                    <small>{date(s.updateTime)}</small>
                   </div>
-                  {a.releaseId === l.targetId && <span className="badge ready">当前绑定</span>}
+                  <button onClick={() => open(s.conversationId)}>查看详情</button>
                 </div>
               ))}
-              {!releases.length && <Empty title="近期没有成功发布" />}
-            </div>
+            </section>
           )}
-          <div className="card" hidden={tab !== 'trial'}>
-            {agentState(a) === 'ready' ? (
-              <Trial key={a.releaseId} agent={a} sessions={data.recentSessions} />
-            ) : (
-              <Empty title="暂不可调用">
-                <p>请先启用 Agent 并发布可用版本。</p>
-              </Empty>
-            )}
-          </div>
+        </div>
+        <section className="panel card">
+          <h2>
+            <Terminal />
+            调用验证
+          </h2>
+          <Trial agent={a} sessions={data.recentSessions} />
         </section>
       </div>
+      {credentials && a.hookAddress && (
+        <AccessDialog
+          mode="callback"
+          target={{ departmentId: a.departmentId, hookAddress: a.hookAddress }}
+          close={() => show(false)}
+        />
+      )}
+      {session && <SessionDialog id={session} close={() => open('')} />}
     </>
   )
 }

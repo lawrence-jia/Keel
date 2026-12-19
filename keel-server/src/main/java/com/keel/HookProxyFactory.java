@@ -35,7 +35,6 @@ record HookProxyFactory(HookChannels channels) {
         var headers = new Metadata();
         headers.put(HookService.AUTH, "Bearer " + token);
         headers.put(HookService.AGENT, ctx.getAgentId());
-        headers.put(HookService.VERSION, ctx.getServiceVersion());
         W3CTraceContextPropagator.getInstance().inject(Context.current(),headers,
                 (h,key,value) -> h.put(Metadata.Key.of(key, Metadata.ASCII_STRING_MARSHALLER),value));
         return HooksGrpc.newBlockingStub(channel).withInterceptors(MetadataUtils.newAttachHeadersInterceptor(headers));

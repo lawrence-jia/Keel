@@ -15,7 +15,6 @@ import {
   Waves,
 } from 'lucide-react'
 import { message, refresh } from '../api/http'
-import { agentLabels, agentState, type Agent } from '../api/types'
 
 export function Logo() {
   return (
@@ -33,10 +32,6 @@ export function Emblem({ name }: { name: string }) {
       <Icon />
     </span>
   )
-}
-export function Badge({ agent }: { agent: Agent }) {
-  const state = agentState(agent)
-  return <span className={'badge ' + state}>{agentLabels[state]}</span>
 }
 export function Dialog({
   wide = false,
@@ -76,78 +71,6 @@ export function Dialog({
   )
 }
 
-export function Action({
-  children,
-  details,
-  run,
-  danger = false,
-  disabled = false,
-  confirm,
-}: {
-  children: ReactNode
-  details: ReactNode
-  run: () => Promise<unknown>
-  danger?: boolean
-  disabled?: boolean
-  confirm?: string
-}) {
-  const [open, show] = useState(false),
-    [busy, set] = useState(false),
-    [error, fail] = useState('')
-  async function submit() {
-    if (busy) return
-    set(true)
-    try {
-      await run()
-      await refresh('/')
-      show(false)
-    } catch (e) {
-      fail(message(e))
-    } finally {
-      set(false)
-    }
-  }
-  const label =
-    confirm ??
-    (typeof children === 'string'
-      ? children.startsWith('确认')
-        ? children
-        : '确认' + children
-      : '确认变更')
-  return (
-    <>
-      <button
-        type="button"
-        className={danger ? 'danger' : 'primary'}
-        disabled={disabled || busy}
-        onClick={() => {
-          fail('')
-          show(true)
-        }}
-      >
-        {children}
-      </button>
-      {open && (
-        <Dialog title={label} close={() => !busy && show(false)}>
-          <div className="review">{details}</div>
-          <ErrorText value={error} />
-          <div className="row end actions">
-            <button disabled={busy} onClick={() => show(false)}>
-              {error ? '返回' : '取消'}
-            </button>
-            <button
-              className={danger ? 'danger solid' : 'primary'}
-              disabled={busy || !!error}
-              onClick={submit}
-            >
-              {busy ? '提交中…' : label}
-            </button>
-          </div>
-        </Dialog>
-      )}
-    </>
-  )
-}
 export function Id({ value, short = false }: { value: string; short?: boolean }) {
   const [result, set] = useState('')
   return (

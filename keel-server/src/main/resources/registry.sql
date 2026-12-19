@@ -2,10 +2,9 @@ CREATE TABLE IF NOT EXISTS t_keel_agent (
     agent_id varchar(64) primary key,
     name varchar(128) not null,
     description varchar(500),
-    max_tool_steps integer not null default 4,
-    status varchar(16) not null default 'ENABLED',
-    create_time timestamp not null default current_timestamp,
-    update_time timestamp not null default current_timestamp
+    department_id varchar(64) not null,
+    hook_address varchar(260),
+    create_time timestamp not null default current_timestamp
 );
 
 CREATE TABLE IF NOT EXISTS t_keel_audit_log (
@@ -18,24 +17,11 @@ CREATE TABLE IF NOT EXISTS t_keel_audit_log (
     create_time timestamp not null default current_timestamp
 );
 
-CREATE TABLE IF NOT EXISTS t_keel_release (
-    release_id varchar(64) primary key,
-    environment varchar(64) not null,
-    department_id varchar(64) not null,
-    manifest text not null,
-    status varchar(16) not null,
-    error varchar(500),
-    create_time timestamp not null default current_timestamp
-);
 CREATE TABLE IF NOT EXISTS t_keel_service_access (
     department_id varchar(64) primary key,
     token_hash varchar(64) not null unique,
-    can_publish boolean not null default false
+    can_register boolean not null default false
 );
-
--- Existing installations retain historical rows. Only explicitly bound agents can accept requests.
-ALTER TABLE t_keel_agent ADD COLUMN IF NOT EXISTS release_id varchar(64);
-ALTER TABLE t_keel_agent ADD COLUMN IF NOT EXISTS department_id varchar(64);
 
 CREATE TABLE IF NOT EXISTS t_keel_credential (
     namespace varchar(64) not null,
@@ -45,7 +31,3 @@ CREATE TABLE IF NOT EXISTS t_keel_credential (
     update_time timestamptz not null default now(),
     primary key(namespace,alias)
 );
-
--- Require a new explicit binding for releases predating the single-agent manifest.
-UPDATE t_keel_agent a SET release_id=NULL FROM t_keel_release r
-WHERE a.release_id=r.release_id AND (r.manifest::jsonb->>'agentId') IS DISTINCT FROM a.agent_id;

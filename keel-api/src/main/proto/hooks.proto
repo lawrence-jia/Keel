@@ -17,13 +17,12 @@ message Capabilities {
 message ExecutionContext {
   string run_id = 1;
   string trace_id = 2;
-  string release_id = 3;
+  reserved 3, 9;
   string agent_id = 4;
   string session_id = 5;
   string user_id = 6;
   int32 step = 7;
   int64 remaining_ms = 8;
-  string service_version = 9;
   string department_id = 10;
   string request_id = 11;
 }
@@ -77,6 +76,8 @@ enum Action {
   TERMINATE = 5;
 }
 message HookReply {
+  // Only onRunStart may offer tools. Built-ins carry a name only.
+  repeated Tool tools = 11;
   Action action = 1;
   oneof result {
     string instruction = 2;

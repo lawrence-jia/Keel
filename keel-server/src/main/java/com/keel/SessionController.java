@@ -10,7 +10,7 @@ import java.util.List;
 @RestController
 @RequestMapping("/api/keel/sessions")
 public record SessionController(ServiceAccess auth, JdbcTemplate jdbc, AgentStreamService streams,
-                                ServerlessRegistryService registry) {
+                                AgentRegistry registry) {
     record NewSession(String userId, String agentId) {}
     record CreatedSession(String sessionId) {}
 
@@ -26,7 +26,7 @@ public record SessionController(ServiceAccess auth, JdbcTemplate jdbc, AgentStre
     public ApiResult<List<Session>> sessions(HttpServletRequest request,
             @RequestParam String userId, @RequestParam String agentId,
             @RequestParam(defaultValue="0") int offset) {
-        registry.requireActiveAgent(agentId,auth.requireService(request));
+        registry.requireAgent(agentId,auth.requireService(request));
         return ApiResult.ok(jdbc.query("""
                 SELECT conversation_id, agent_id, title, last_time FROM t_keel_session
                 WHERE user_id=? AND agent_id=? ORDER BY last_time DESC, conversation_id LIMIT 50 OFFSET ?
@@ -38,7 +38,7 @@ public record SessionController(ServiceAccess auth, JdbcTemplate jdbc, AgentStre
     public ApiResult<List<Turn>> turns(@PathVariable String id, HttpServletRequest request,
             @RequestParam String userId, @RequestParam String agentId,
             @RequestParam(defaultValue="0") int offset) {
-        registry.requireActiveAgent(agentId,auth.requireService(request));
+        registry.requireAgent(agentId,auth.requireService(request));
         return ApiResult.ok(jdbc.query("""
                 SELECT r.id, r.agent_id, q.content, a.content, r.status, r.create_time
                 FROM t_keel_run r

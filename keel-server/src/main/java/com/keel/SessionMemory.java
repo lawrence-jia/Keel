@@ -13,11 +13,11 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 import java.util.function.Function;
 
-import static com.keel.ServerlessRegistryService.computeScope;
+import static com.keel.AgentRegistry.computeScope;
 
 /** Local Hooks and authenticated SDK calls share the same data access rules. */
 @Component
-record SessionMemory(JdbcTemplate db, TransactionTemplate tx, ServerlessRegistryService registry,
+record SessionMemory(JdbcTemplate db, TransactionTemplate tx, AgentRegistry registry,
                      MemoryData data, LongTermStore store, ShortTermStore history) implements MemoryAccess {
     @Override public MemoryPage readMemory(ExecutionContext ctx, MemoryRead options) {
         if (!ctx.equals(HookInvoker.CURRENT.get())) throw new GlobalErrors.ForbiddenException();
@@ -27,7 +27,7 @@ record SessionMemory(JdbcTemplate db, TransactionTemplate tx, ServerlessRegistry
 
     MemoryPage read(Caller caller, ReadMemoryRequest request) {
         var target = request.getTarget();
-        String agent = registry.requireActiveAgent(target.getAgentId(),caller).agentId();
+        String agent = registry.requireAgent(target.getAgentId(),caller).agentId();
         requireSession(target.getSessionId(),target.getUserId(),agent,false);
         var options = request.getOptions();
         return data.read(new MemoryStore.Request(computeScope(target.getUserId(),agent),
@@ -51,7 +51,7 @@ record SessionMemory(JdbcTemplate db, TransactionTemplate tx, ServerlessRegistry
     }
 
     private MemoryPage edit(Caller caller, MemoryTarget target, Function<String,MemoryPage> action) {
-        String agent = registry.requireActiveAgent(target.getAgentId(),caller).agentId();
+        String agent = registry.requireAgent(target.getAgentId(),caller).agentId();
         return tx.execute(status -> {
             requireSession(target.getSessionId(),target.getUserId(),agent,true);
             requireIdle(target.getSessionId());
@@ -60,7 +60,7 @@ record SessionMemory(JdbcTemplate db, TransactionTemplate tx, ServerlessRegistry
     }
 
     void clear(Caller caller, ClearHistoryRequest request) {
-        String agent = registry.requireActiveAgent(request.getAgentId(),caller).agentId();
+        String agent = registry.requireAgent(request.getAgentId(),caller).agentId();
         tx.executeWithoutResult(status -> {
             requireSession(request.getSessionId(),request.getUserId(),agent,true);
             requireIdle(request.getSessionId());

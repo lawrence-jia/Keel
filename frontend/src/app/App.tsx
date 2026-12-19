@@ -3,11 +3,9 @@ import { Routes, Route, NavLink, Navigate, Link, useLocation } from 'react-route
 import {
   Boxes,
   Building2,
-  Wrench,
   Activity,
   Database,
   LogOut,
-  Layers3,
   ArrowRight,
   KeyRound,
   Eye,
@@ -25,17 +23,12 @@ import { cache, api, identify, message, useData, ApiError } from '../api/http'
 import { type Health, type Registry, registry } from '../api/types'
 import { Logo, State, ErrorText, Dialog } from '../ui/Common'
 import { Agents, Detail } from '../features/agents/Agents'
-import Tools from '../features/tools/Tools'
 import Runs from '../features/runs/Runs'
 import Memory from '../features/memory/Memory'
 import Access from '../features/access/Access'
-import Publish from '../features/releases/Publish'
-import Releases from '../features/releases/Releases'
 
 const pages = [
   ['agents', 'Agent 目录', Boxes],
-  ['releases', '版本发布', Layers3],
-  ['tools', '工具清单', Wrench],
   ['access', '部门接入', Building2],
   ['runs', '运行记录', Activity],
   ['memory', '记忆管理', Database],
@@ -112,7 +105,7 @@ function SignIn({ notice, success }: { notice: string; success: () => void }) {
         </div>
         <form onSubmit={login}>
           <h1>连接控制台</h1>
-          <p>管理 Keel 上的 Agent、发布版本和运行记录。</p>
+          <p>注册部门 Agent，验证调用，查看运行记录和记忆。</p>
           <label htmlFor="token">管理员令牌</label>
           <div className="field key-field">
             <KeyRound />
@@ -215,7 +208,7 @@ export default function App() {
         <nav aria-label="控制台导航">
           {pages.map(([path, label, Icon], i) => (
             <div key={path}>
-              {(i === 0 || i === 4) && (
+              {(i === 0 || i === 2) && (
                 <div className="nav-section">{i === 0 ? '资源管理' : '运行与数据'}</div>
               )}
               <NavLink to={'/' + path} onClick={() => open(false)}>
@@ -263,12 +256,6 @@ export default function App() {
             <Routes>
               <Route path="/agents" element={<Agents data={q.data} />} />
               <Route path="/agents/:id" element={<Detail data={q.data} />} />
-              <Route
-                path="/agents/:id/releases/new"
-                element={<Publish key={pathname} data={q.data} />}
-              />
-              <Route path="/releases/:id?" element={<Releases data={q.data} />} />
-              <Route path="/tools" element={<Tools data={q.data} />} />
               <Route path="/access" element={<Access data={q.data} />} />
               <Route path="/runs" element={<Runs data={q.data} />} />
               <Route path="/memory" element={<Memory />} />

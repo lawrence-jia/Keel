@@ -1,0 +1,39 @@
+.access .card > label {
+  max-width: 420px;
+  margin-bottom: 24px;
+}
+.access .item {
+  padding-block: 22px;
+}
+.access .item:last-child {
+  padding-bottom: 0;
+}
+.access .item h3 {
+  margin: 0 0 5px;
+}
+.access .log-line {
+  padding-top: 15px;
+  padding-bottom: 15px;
+}
+.access .card > p {
+  margin: 0 0 18px;
+}
+.access .log-line span {
+  flex: 1;
+  min-width: min(100%, 210px);
+  overflow-wrap: anywhere;
+}
+.access-ok {
+  color: var(--green);
+  overflow-wrap: anywhere;
+}
+
+.access-form .warning {
+  margin: 0;
+}
+@media (max-width: 500px) {
+  .access .item > div:first-child,
+  .access .log-line span {
+    flex-basis: 100%;
+  }
+}

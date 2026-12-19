@@ -68,18 +68,13 @@ export const api = async <T>(path: string, method = 'GET', body?: unknown, signa
       !Array.isArray(data.auditLogs) ||
       !Array.isArray(data.recentSessions) ||
       'mcpProviders' in data ||
-      data.agents.some((a) => !a?.agentId || !('departmentId' in a) || !('manifest' in a))
+      data.agents.some(
+        (a) => !a?.agentId || !('departmentId' in a) || !('hookAddress' in a) || !a.createdAt,
+      )
     )
       throw new Error('控制台与 Keel 接口不匹配，请检查服务版本和代理地址。')
   }
   return result
-}
-export async function verifyBinding(id: string, expected?: string | null) {
-  const current = (await api<Registry>(registry)).agents.find((a) => a.agentId === id)
-  if (!current || current.releaseId !== expected) {
-    void refresh(registry)
-    throw new Error('版本绑定已变化，请返回详情核对后重试。')
-  }
 }
 export function useData<T>(path: string, enabled = true) {
   return useQuery({

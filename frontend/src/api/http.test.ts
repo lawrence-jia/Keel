@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { api, cache, identify, parse, verifyBinding } from './http'
+import { api, cache, identify, parse } from './http'
 
 afterEach(() => {
   identify('')
@@ -39,16 +39,14 @@ it('blocks incompatible registries before rendering even when the agent list is 
   await expect(api('/admin/registry')).rejects.toThrow('接口不匹配')
 })
 
-it('rechecks the live binding before replacing a release', async () => {
+it('accepts a registration with no remote hooks', async () => {
   const data = {
-    agents: [{ agentId: 'a', departmentId: 'd', manifest: null, releaseId: 'new' }],
+    agents: [
+      { agentId: 'a', departmentId: 'one', hookAddress: null, createdAt: '2026-12-19T00:00:00Z' },
+    ],
     auditLogs: [],
     recentSessions: [],
   }
-  vi.stubGlobal(
-    'fetch',
-    vi.fn().mockImplementation(async () => Response.json({ code: '0', data })),
-  )
-  await expect(verifyBinding('a', 'old')).rejects.toThrow('绑定已变化')
-  await expect(verifyBinding('a', 'new')).resolves.toBeUndefined()
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ code: '0', data })))
+  await expect(api('/admin/registry')).resolves.toEqual(data)
 })

@@ -29,6 +29,14 @@ const actions: Record<string, string> = {
   USE: '读取凭证',
 }
 
+function auditTarget(log: Registry['auditLogs'][number]) {
+  const { targetType, targetId, detail } = log
+  if (targetType !== 'SERVICE') return detail + ' / ' + targetId
+  if (detail === 'register=true') return targetId + ' · 调用与注册'
+  if (detail === 'register=false') return targetId + ' · 仅调用'
+  return targetId
+}
+
 function IssuedToken({ token }: { token: string }) {
   const [visible, show] = useState(false),
     [notice, set] = useState('')
@@ -71,23 +79,21 @@ function IssuedToken({ token }: { token: string }) {
   )
 }
 
-export type Target = { departmentId: string; hookAddress?: string; serviceVersion?: string }
+export type Target = { departmentId: string; hookAddress?: string }
 export function AccessDialog({
   mode,
   target,
   close,
-  onSaved,
 }: {
   mode: Mode
   target: Target
   close: () => void
-  onSaved?: () => void
 }) {
   const [busy, wait] = useState(false),
     [error, fail] = useState<unknown>()
   const [result, set] = useState<{ note: string; token?: string }>()
-  const [publish, allow] = useState(false)
-  const { departmentId, hookAddress, serviceVersion } = target
+  const [register, allow] = useState(false)
+  const { departmentId, hookAddress } = target
   const callback = mode === 'callback',
     credential = mode === 'credential'
   async function submit(e: FormEvent<HTMLFormElement>) {
@@ -101,26 +107,27 @@ export function AccessDialog({
     try {
       const base = '/admin/departments/' + enc(departmentId) + '/token'
       if (mode === 'issue') {
-        const { token } = await api<{ token: string }>(base + '?publish=' + publish, 'PUT')
-        set({ note: '已签发' + (publish ? '调用与发布' : '仅调用') + '令牌', token })
+        const { token } = await api<{ token: string }>(base + '?register=' + register, 'PUT')
+        set({
+          note: '已签发' + (register ? '调用与注册' : '仅调用') + '令牌',
+          token,
+        })
       } else if (mode === 'revoke') {
         await api(base, 'DELETE')
         set({ note: '该部门的原令牌已不可用' })
       } else if (callback) {
         await api('/admin/hook-services', 'PUT', {
           departmentId,
-          hookAddress: read('address'),
-          serviceVersion: read('version'),
+          hookAddress: read('hookAddress'),
           token: read('secret'),
         })
-        onSaved?.()
         set({ note: '回调凭证已保存，调用时将验证服务能力' })
       } else {
         const namespace = read('namespace'),
           alias = read('alias')
         if ([namespace, alias].some((v) => v === '.' || v === '..'))
           throw Error('凭证标识不能为路径片段。')
-        if (namespace === 'hooks') throw Error('请使用回调凭证入口，按部门、服务和版本保存。')
+        if (namespace === 'hooks') throw Error('请使用回调凭证入口，按部门和地址保存。')
         await api('/admin/credentials/' + enc(namespace) + '/' + enc(alias), 'PUT', {
           value: read('secret'),
         })
@@ -154,11 +161,11 @@ export function AccessDialog({
           {!credential && <div className="review">所属部门 {departmentId}</div>}
           {mode === 'issue' && (
             <label className="check">
-              <input type="checkbox" checked={publish} onChange={(e) => allow(e.target.checked)} />
-              同时授予本部门 Agent 注册与发布权限
+              <input type="checkbox" checked={register} onChange={(e) => allow(e.target.checked)} />
+              同时授予本部门 Agent 注册权限
             </label>
           )}
-          {callback && <HookFields address={hookAddress} version={serviceVersion} />}
+          {callback && <AddressField address={hookAddress} />}
           {credential && (
             <>
               <label>
@@ -197,7 +204,7 @@ export function AccessDialog({
               : mode === 'revoke'
                 ? '撤销将中断整个部门使用此令牌的后续请求，恢复访问需要重新签发。'
                 : callback
-                  ? '同部门、同地址和同版本共用此凭证。写入会覆盖旧值，不会发布版本。'
+                  ? '同一部门和服务地址共用此凭证，写入会覆盖旧值。'
                   : '写入会覆盖同名凭证。基座使用哪个别名由服务端配置决定。'}
           </p>
           <ErrorText value={error} />
@@ -215,46 +222,28 @@ export function AccessDialog({
   )
 }
 
-export function HookFields({
+export function AddressField({
   address,
-  version,
-  onChange,
+  optional = false,
 }: {
   address?: string
-  version?: string
-  onChange?: (value: { address?: string; version?: string }) => void
+  optional?: boolean
 }) {
   return (
-    <div className="hook-fields">
-      <label>
-        服务逻辑地址
-        <input
-          name="address"
-          readOnly={!!address && !onChange}
-          onChange={(e) => onChange?.({ address: e.target.value })}
-          required
-          defaultValue={address}
-          placeholder="服务名:端口"
-          autoComplete="off"
-          spellCheck={false}
-          pattern="[a-zA-Z0-9.\-]{1,253}:[0-9]{1,5}"
-          title="填写服务名和端口，不包含协议或路径"
-        />
-      </label>
-      <label>
-        服务版本
-        <input
-          name="version"
-          readOnly={!!version && !onChange}
-          onChange={(e) => onChange?.({ version: e.target.value })}
-          required
-          defaultValue={version}
-          maxLength={64}
-          pattern="[a-zA-Z0-9_\-][a-zA-Z0-9_.\-]{0,63}"
-          autoComplete="off"
-        />
-      </label>
-    </div>
+    <label>
+      {optional ? '远程 Hook 地址（可选）' : '服务逻辑地址'}
+      <input
+        name="hookAddress"
+        readOnly={!!address}
+        required={!optional}
+        defaultValue={address}
+        placeholder="服务名:端口"
+        autoComplete="off"
+        spellCheck={false}
+        pattern="[a-zA-Z0-9.\-]{1,253}:[0-9]{1,5}"
+        title="填写服务名和端口，不包含协议或路径"
+      />
+    </label>
   )
 }
 
@@ -264,7 +253,9 @@ export default function Access({ data }: { data: Registry }) {
   const [mode, open] = useState<Mode>()
   const departments = [...new Set(data.agents.map((a) => a.departmentId).filter(Boolean))].sort()
   const valid = /^[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,63}$/.test(department)
-  const logs = data.auditLogs.filter((l) => l.targetType === 'SERVICE' || l.targetType === 'CREDENTIAL')
+  const logs = data.auditLogs.filter(
+    (l) => l.targetType === 'SERVICE' || l.targetType === 'CREDENTIAL',
+  )
   return (
     <>
       <Title
@@ -297,7 +288,7 @@ export default function Access({ data }: { data: Registry }) {
                 <KeyRound />
                 部门服务令牌
               </h3>
-              <p>业务端调用 Keel 使用，可选授予发布权限。</p>
+              <p>业务端调用 Keel 使用，可选授予注册权限。</p>
             </div>
             <div className="row">
               <button className="danger" disabled={!valid} onClick={() => open('revoke')}>
@@ -314,7 +305,7 @@ export default function Access({ data }: { data: Registry }) {
                 <Cable />
                 远程 Hook 回调
               </h3>
-              <p>Keel 调用部门服务使用，按服务地址和版本保存。</p>
+              <p>Keel 调用部门服务使用，按部门和服务地址保存。</p>
             </div>
             <button disabled={!valid} onClick={() => open('callback')}>
               配置回调
@@ -344,16 +335,7 @@ export default function Access({ data }: { data: Registry }) {
           {logs.map((l) => (
             <div className="row split item log-line" key={l.id}>
               <b>{actions[l.action] || l.action}</b>
-              <span className="text">
-                {l.targetType === 'SERVICE'
-                  ? l.targetId +
-                    (l.action === 'ISSUE'
-                      ? l.detail === 'publish=true'
-                        ? ' · 调用与发布'
-                        : ' · 仅调用'
-                      : '')
-                  : l.detail + ' / ' + l.targetId}
-              </span>
+              <span className="text">{auditTarget(l)}</span>
               <small>
                 {l.actor} · {date(l.createTime)}
               </small>

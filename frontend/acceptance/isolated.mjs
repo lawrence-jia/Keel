@@ -68,10 +68,14 @@ export async function isolated(test) {
         await sleep(250)
       }
     }
-    const socket = createServer().listen(0, host)
-    await once(socket, 'listening')
-    const http = String(socket.address().port)
-    await new Promise((resolve) => socket.close(resolve))
+    async function freePort() {
+      const socket = createServer().listen(0, host)
+      await once(socket, 'listening')
+      const port = String(socket.address().port)
+      await new Promise((resolve) => socket.close(resolve))
+      return port
+    }
+    const http = await freePort()
     process.env.API_ORIGIN = 'http://' + host + ':' + http
     const settings = {
       KEEL_ADMIN_TOKEN: admin,
@@ -110,8 +114,8 @@ export async function isolated(test) {
       }
       throw Error('Keel did not start. ' + logs)
     }
-    async function remote(id) {
-      provider = java('Department', [id], { CALLBACK_TOKEN: callback })
+    async function remote(id, port) {
+      provider = java('Department', [id, port], { CALLBACK_TOKEN: callback })
       return new Promise((resolve, reject) => {
         let out = ''
         const timer = setTimeout(() => reject(Error('Hook startup timeout')), 12000)
@@ -135,7 +139,7 @@ export async function isolated(test) {
     const p = await browser.newPage({ locale: 'zh-CN', viewport: { width: 1400, height: 930 } })
     p.setDefaultTimeout(7000)
     const base = 'http://' + host + ':' + web.httpServer.address().port
-    await test({ p, base, admin, callback, boot, remote, disconnect: () => stop(provider) })
+    await test({ p, base, admin, callback, boot, remote, freePort, disconnect: () => stop(provider) })
   } finally {
     await browser?.close()
     await web?.close()

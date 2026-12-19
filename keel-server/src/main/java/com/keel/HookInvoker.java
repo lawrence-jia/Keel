@@ -31,11 +31,11 @@ record HookInvoker(KeelHooks.Binding binding) {
                         .call(() -> binding.invoker().invoke(input));
                 if (reply.getSerializedSize() > MAX_HOOK_BYTES) throw new IllegalArgumentException("Hook 输出过大");
                 HookContract.validate(input, reply);
-                trace.hook(name, context.getServiceVersion(), reply.getAction().name(), start);
+                trace.hook(name, reply.getAction().name(), start);
                 return reply;
             });
         } catch (Exception e) {
-            throw HookFinder.failure(name, context, trace, start, e);
+            throw HookFinder.failure(name, trace, start, e);
         }
     }
 }

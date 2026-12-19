@@ -14,6 +14,7 @@ public final class AgentLoop {
     public record Inference(ModelResult model, int bytes, int dropped) {}
     public interface Services {
         HookReply invoke(HookRequest input, int step) throws Exception;
+        List<ToolDescriptor> tools(List<Tool> requested) throws Exception;
         Recall recall(boolean includeFacts);
         Proposal proposal();
         Inference infer(List<AgentMessage> messages, List<ToolDescriptor> tools) throws Exception;
@@ -24,12 +25,13 @@ public final class AgentLoop {
         void contextBuilt(long since);
     }
 
+    private static final int STEP_LIMIT = 4;
     private static final HookReply PASS = HookReply.newBuilder().setAction(CONTINUE).build();
     private final Services services;
     private final ObjectMapper json;
-    private final List<ToolDescriptor> tools;
+    private List<ToolDescriptor> tools;
     private final Set<String> hooks;
-    private final List<Tool> hookTools;
+    private List<Tool> hookTools;
     private final String query;
     private final RunContext context;
     private final List<AgentMessage> messages = new ArrayList<>();
@@ -37,24 +39,20 @@ public final class AgentLoop {
     private int step, calls, bytes, dropped;
     private final Set<String> toolCallIds = new HashSet<>();
 
-    public AgentLoop(Services services, ObjectMapper json, List<ToolDescriptor> tools, Set<String> hooks,
+    public AgentLoop(Services services, ObjectMapper json, Set<String> hooks,
                      String query, RunContext context) {
         this.services = services;
         this.json = json;
-        this.tools = List.copyOf(tools);
         this.hooks = Set.copyOf(hooks);
-        this.hookTools = hooks.contains("beforeLLM") ? tools.stream()
-                .map(t -> Tool.newBuilder().setName(t.name()).setDescription(t.description())
-                        .setSchemaJson(t.parametersJsonSchema()).build()).toList() : List.of();
         this.query = query;
         this.context = context;
     }
 
-    public Answer run(int limit) throws Exception {
+    public Answer run() throws Exception {
         String answer;
         try {
             initialize();
-            answer = decide(Math.min(32, limit));
+            answer = decide();
         } catch (Terminate end) {
             answer = end.getMessage();
         }
@@ -80,31 +78,35 @@ public final class AgentLoop {
     private void initialize() throws Exception {
         var question = Question.newBuilder().setQuery(query);
         var start = hook(HookRequest.newBuilder().setOnRunStart(question));
+        tools = services.tools(start.getToolsList());
+        hookTools = hooks.contains("beforeLLM") ? tools.stream()
+                .map(t -> Tool.newBuilder().setName(t.name()).setDescription(t.description())
+                        .setSchemaJson(t.parametersJsonSchema()).build()).toList() : List.of();
         var before = hook(HookRequest.newBuilder().setBeforeRecall(question));
         var recall = services.recall(!before.hasFacts());
         var facts = before.hasFacts() ? before.getFacts() : Facts.newBuilder().putAllValues(recall.facts()).build();
         var after = hook(HookRequest.newBuilder().setAfterRecall(facts));
         if (after.hasFacts()) facts = after.getFacts();
         dropped = recall.dropped();
-        messages.addAll(recall.history());
         if (start.hasInstruction()) messages.add(AgentMessage.system(start.getInstruction()));
+        messages.addAll(recall.history());
         if (facts.getValuesCount() > 0)
             messages.add(AgentMessage.system("[长期记忆]\n" + json.writeValueAsString(facts.getValuesMap())));
         messages.add(AgentMessage.user(query));
     }
 
-    private String decide(int limit) throws Exception {
-        for (; step < limit; step++) {
+    private String decide() throws Exception {
+        for (; step < STEP_LIMIT; step++) {
             context.remainingMs();
             try (var scope = services.step(step)) {
-                var answer = decideStep(limit);
+                var answer = decideStep();
                 if (answer != null) return answer;
             }
         }
         throw new IllegalStateException("超过循环或工具上限");
     }
 
-    private String decideStep(int limit) throws Exception {
+    private String decideStep() throws Exception {
         long since = System.nanoTime();
         var prepared = prepare();
         services.contextBuilt(since);
@@ -127,7 +129,7 @@ public final class AgentLoop {
         var after = hook(HookRequest.newBuilder().setAfterLlm(result));
         if (after.hasModel()) result = after.getModel();
         if (result.getToolCallsCount() == 0) return result.getContent();
-        if (step + 1 >= limit || calls + result.getToolCallsCount() > 64)
+        if (step + 1 >= STEP_LIMIT || calls + result.getToolCallsCount() > 64)
             throw new IllegalStateException("超过循环或工具上限");
         var batch = new ArrayList<Call>();
         for (var call : result.getToolCallsList()) {

@@ -3,8 +3,8 @@ package com.keel;
 import com.keel.memory.MemoryStore;
 import com.keel.memory.LongTermStore;
 import com.keel.memory.MemoryStore.Pending;
-import com.keel.ServerlessRegistryService.RegistryView;
-import com.keel.ServerlessRegistryService.SessionTraceView;
+import com.keel.AgentRegistry.RegistryView;
+import com.keel.AgentRegistry.SessionTraceView;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.web.bind.annotation.*;
@@ -16,7 +16,6 @@ import java.util.*;
 public class AdminController {
     public record PutMemoryBody(String scope, long expected, String key, String value) {}
     public record ConfirmBody(String scope, String conversationId, String requestId) {}
-    public record AgentStatusBody(String status) {}
 
     public record FactView(String key, String value) {}
     public record MemoryView(String scope, String label, long revision,
@@ -29,11 +28,11 @@ public class AdminController {
 
     private final ServiceAccess auth;
     private final LongTermStore memory;
-    private final ServerlessRegistryService registry;
+    private final AgentRegistry registry;
     private final CredentialStore credentials;
     private final int serverPort;
     private final int grpcPort;
-    public AdminController(ServiceAccess auth, LongTermStore memory, ServerlessRegistryService registry, CredentialStore credentials,
+    public AdminController(ServiceAccess auth, LongTermStore memory, AgentRegistry registry, CredentialStore credentials,
                                @Value("${server.port:8088}") int serverPort,
                                @Value("${keel.grpc-port:9095}") int grpcPort) {
         this.auth = auth;
@@ -62,7 +61,6 @@ public class AdminController {
         info.put("keelPort", serverPort);
         info.put("grpcPort", grpcPort);
         info.put("memoryStatus", memoryStatus);
-        info.put("onlineAgents", registry.onlineAgentCount());
         return ApiResult.ok(info);
     }
 
@@ -120,14 +118,6 @@ public class AdminController {
     public ApiResult<RegistryView> getRegistry(HttpServletRequest req) {
         auth.requireAdmin(req);
         return ApiResult.ok(registry.getAdminRegistryView());
-    }
-
-    @PatchMapping("/admin/agents/{agentId}/status")
-    public ApiResult<RegistryView> setAgentStatus(@PathVariable String agentId,
-                                                  @RequestBody AgentStatusBody body,
-                                                  HttpServletRequest req) {
-        auth.requireAdmin(req);
-        return ApiResult.ok(registry.setAgentStatus(agentId, body.status(), "admin"));
     }
 
     @GetMapping("/admin/sessions/{conversationId}/messages")

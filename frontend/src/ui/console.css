@@ -309,7 +309,7 @@ table {
   width: 14%;
 }
 .agents th:nth-child(4) {
-  width: 15%;
+  width: 19%;
 }
 .agents th:first-child,
 .agents td:first-child {
@@ -420,10 +420,6 @@ table {
   color: var(--green);
   background: #e4f6f0;
 }
-.badge.disabled {
-  color: #ac4c29;
-  background: #fff0e9;
-}
 .badge.offline {
   color: #aa3329;
   background: #ffedec;
@@ -446,11 +442,6 @@ table {
   grid-template-columns: minmax(275px, 0.85fr) minmax(0, 1.65fr);
   align-items: start;
   gap: 22px;
-}
-.grid-cards {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(360px, 100%), 1fr));
-  gap: 18px;
 }
 .facts {
   display: grid;
@@ -519,15 +510,6 @@ details > .row,
 details > button,
 details > .snippet {
   margin-bottom: 16px;
-}
-.toolbar {
-  margin-bottom: 20px;
-}
-.field.toolbar {
-  max-width: 400px;
-}
-.toolbar input {
-  flex: 1;
 }
 .item {
   border-top: 1px solid var(--line);
@@ -820,14 +802,11 @@ details > .snippet {
   .agent-cell.big {
     gap: 11px;
   }
+  .agent-cell.big .id code {
+    font-size: 11px;
+  }
 }
 
-.message {
-  margin-top: 18px;
-}
-.toolbar .field {
-  width: min(355px, 100%);
-}
 .segment .item:first-child {
   border-top: none;
 }
@@ -849,9 +828,6 @@ details > .snippet {
   }
   .topbar {
     gap: 8px;
-  }
-  .workspace .toolbar button {
-    padding-inline: 9px;
   }
   .title .row:has(.refresh-label) {
     margin-left: auto;
@@ -883,9 +859,6 @@ details > .snippet {
   }
   .title .row {
     gap: 6px;
-  }
-  .toolbar .field {
-    flex-basis: 100%;
   }
 }
 .controls:first-child {
@@ -926,18 +899,6 @@ details > .snippet {
   padding: 10px;
   color: var(--blue);
   border-radius: 11px;
-}
-.version-link {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  max-width: 100%;
-}
-.version-link code {
-  font-size: 12px;
-}
-.version-link svg.lucide {
-  width: 14px;
 }
 .turn {
   padding: 16px 18px;
@@ -1019,5 +980,37 @@ details > .snippet {
   .tabs button:hover:not(:disabled) {
     font-size: 12px;
     gap: 4px;
+  }
+}
+.route-kind {
+  font-size: 13px;
+  color: var(--ink);
+}
+.agents .host {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.detail .facts dd {
+  overflow-wrap: anywhere;
+}
+.discovery {
+  border-top: 1px solid var(--line);
+  margin-top: 20px;
+  padding-top: 16px;
+  font-size: 13px;
+}
+@media (max-width: 1040px) and (min-width: 901px), (max-width: 820px) {
+  .columns.detail {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (max-width: 720px) {
+  .columns.detail > section {
+    grid-row: 1;
+  }
+  .route-kind {
+    font-size: 12px;
+    color: var(--muted);
   }
 }

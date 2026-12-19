@@ -67,8 +67,8 @@ final class Telemetry {
         try {
             db.batchUpdate("""
                     INSERT INTO t_keel_event(run_id,kind,step,tool,elapsed_ms,input_tokens,output_tokens,
-                                             hook,service_version,action,duration_ms,model_source)
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+                                             hook,action,duration_ms,model_source)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?)
                     """,rows);
         } catch (RuntimeException ex) {
             dropped.add(rows.size());
@@ -81,10 +81,10 @@ final class Telemetry {
     }
 
     void terminal(String id, String status) {
-        enqueue(new Object[]{id,"RUN_"+status,-1,"",0,0,0,null,null,null,null,null});
+        enqueue(new Object[]{id,"RUN_"+status,-1,"",0,0,0,null,null,null,null});
     }
 
-    Run start(String id, String release) { return new Run(id, release); }
+    Run start(String id) { return new Run(id); }
 
     final class Run {
         final String id;
@@ -96,17 +96,17 @@ final class Telemetry {
 
         private long modelStart, toolStart;
 
-        Run(String id, String release) {
+        Run(String id) {
             this.id = id;
             root = sdk.getTracer("keel").spanBuilder("agent.run")
-                    .setAttribute("run.id", id).setAttribute("release.id", release).startSpan();
+                    .setAttribute("run.id", id).startSpan();
             traceId = root.getSpanContext().getTraceId();
             event("RUN_STARTED");
         }
 
         private long elapsed(long since) { return TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - since); }
 
-        void queued(long since) { record("QUEUE_WAIT", "", null, null, null, elapsed(since), null, 0, 0); }
+        void queued(long since) { record("QUEUE_WAIT", "", null, null, elapsed(since), null, 0, 0); }
         private Span current() {
             var span = Span.current();
             return traceId.equals(span.getSpanContext().getTraceId()) ? span : root;
@@ -138,22 +138,22 @@ final class Telemetry {
         }
 
         void timed(String kind, long since) {
-            record(kind, "", null, null, null, elapsed(since), null, 0, 0);
+            record(kind, "", null, null, elapsed(since), null, 0, 0);
         }
 
-        void hook(String name, String version, String action, long since) {
+        void hook(String name, String action, long since) {
             if ("beforeLLM".equals(name)) modelStart = since;
-            record("HOOK_FINISHED", "", name, version, action, elapsed(since), null, 0, 0);
+            record("HOOK_FINISHED", "", name, action, elapsed(since), null, 0, 0);
         }
 
-        void hookFailed(String name, String version, String code, long since) {
-            record("HOOK_FAILED", "", name, version, code, elapsed(since), null, 0, 0);
+        void hookFailed(String name, String code, long since) {
+            record("HOOK_FAILED", "", name, code, elapsed(since), null, 0, 0);
         }
 
         void modelStarted() { modelStart = System.nanoTime(); event("MODEL_STARTED"); }
 
         void modelFinished(String source, long in, long out) {
-            record("MODEL_FINISHED", "", null, null, null, elapsed(modelStart), source, in, out);
+            record("MODEL_FINISHED", "", null, null, elapsed(modelStart), source, in, out);
         }
 
         void event(String kind) { event(kind, ""); }
@@ -165,22 +165,22 @@ final class Telemetry {
                 case "MODEL_FAILED" -> elapsed(modelStart);
                 default -> null;
             };
-            record(kind, tool, null, null, null, duration, null, 0, 0);
+            record(kind, tool, null, null, duration, null, 0, 0);
         }
 
-        private synchronized void record(String kind, String tool, String hook, String version, String action,
+        private synchronized void record(String kind, String tool, String hook, String action,
                                          Long duration, String source, long in, long out) {
             if (ended) return;
             if (kind.startsWith("RUN_") || kind.startsWith("MODEL_") || kind.startsWith("TOOL_")
                     || kind.equals("MEMORY_WRITTEN") || kind.equals("HOOK_FAILED")) {
-                enqueue(new Object[]{id,kind,step,tool,elapsed(start),in,out,hook,version,action,duration,source});
+                enqueue(new Object[]{id,kind,step,tool,elapsed(start),in,out,hook,action,duration,source});
             }
             var tags = Attributes.of(AttributeKey.stringKey("kind"),kind);
             events.add(1,tags);
             if (in + out > 0) tokens.add(in + out);
             var attributes = tags.toBuilder().put("step", step).put("tool",tool)
                     .put("input_tokens",in).put("output_tokens",out);
-            if (hook != null) attributes.put("hook",hook).put("service.version",version).put("action",action);
+            if (hook != null) attributes.put("hook",hook).put("action",action);
             if (duration != null) attributes.put("duration.ms",duration);
             if (source != null) attributes.put("model.source",source);
             current().addEvent(kind, attributes.build());

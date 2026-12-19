@@ -21,7 +21,6 @@ create table if not exists t_keel_run (
 );
 create index if not exists idx_run_session on t_keel_run(conversation_id, status);
 
-alter table t_keel_run add column if not exists release_id varchar(64);
 alter table t_keel_session add column if not exists agent_id varchar(64);
 alter table t_keel_session add column if not exists context_cutoff bigint not null default 0;
 -- Only explicit Hook reads pin an entire snapshot, including those served by another instance.
@@ -37,7 +36,6 @@ create table if not exists t_keel_event (
 );
 create index if not exists idx_keel_event_run on t_keel_event(run_id,sequence);
 alter table t_keel_event add column if not exists hook varchar(32);
-alter table t_keel_event add column if not exists service_version varchar(64);
 alter table t_keel_event add column if not exists action varchar(32);
 alter table t_keel_event add column if not exists duration_ms bigint;
 alter table t_keel_event add column if not exists model_source varchar(16);

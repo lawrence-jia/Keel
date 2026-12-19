@@ -6,10 +6,8 @@ export interface Trace {
   kind: string
   tool?: string
   trace_id?: string
-  release_id?: string
   hook?: string
   action?: string
-  service_version?: string
   model_source?: string
   input_tokens?: number
   output_tokens?: number

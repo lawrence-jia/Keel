@@ -18,6 +18,8 @@ public final class HookContract {
     public static void validate(HookRequest request, HookReply reply) {
         var stage = request.getInputCase();
         var result = reply.getResultCase();
+        if (reply.getToolsCount() > 0 && (stage != HookRequest.InputCase.ON_RUN_START
+                || reply.getAction() != Action.MODIFY)) throw new IllegalArgumentException("只有 onRunStart 可提供工具");
         boolean valid = switch (reply.getAction()) {
             case CONTINUE -> result == RESULT_NOT_SET && stage != HookRequest.InputCase.EXECUTE_TOOL;
             case TERMINATE -> result == ANSWER && !reply.getAnswer().isBlank() && switch (stage) {
@@ -25,7 +27,8 @@ public final class HookContract {
                 default -> false;
             };
             case MODIFY -> switch (stage) {
-                case ON_RUN_START -> result == INSTRUCTION && !reply.getInstruction().isBlank();
+                case ON_RUN_START -> result == INSTRUCTION && !reply.getInstruction().isBlank()
+                        || result == RESULT_NOT_SET && reply.getToolsCount() > 0;
                 case AFTER_RECALL -> result == FACTS;
                 case BUILD_CONTEXT, BEFORE_LLM -> result == MESSAGES && reply.getMessages().getItemsCount() > 0;
                 case AFTER_LLM -> result == MODEL;

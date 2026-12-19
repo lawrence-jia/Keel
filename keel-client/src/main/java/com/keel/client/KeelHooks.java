@@ -85,6 +85,21 @@ public final class KeelHooks {
         }
     }
 
+    /** Supplies instructions and tools for this run only. */
+    public static HookReply start(String instruction, Tool... tools) {
+        var reply = HookReply.newBuilder().setAction(Action.MODIFY).addAllTools(List.of(tools));
+        if (!instruction.isBlank()) reply.setInstruction(instruction);
+        return tools.length == 0 && instruction.isBlank() ? proceed() : reply.build();
+    }
+
+    public static Tool builtin(String name) {
+        return Tool.newBuilder().setName(name).build();
+    }
+
+    public static Tool tool(String name, String description, String schemaJson) {
+        return Tool.newBuilder().setName(name).setDescription(description).setSchemaJson(schemaJson).build();
+    }
+
     public static HookReply proceed() { return HookReply.newBuilder().setAction(Action.CONTINUE).build(); }
     public static HookReply model(ModelResult result) {
         return HookReply.newBuilder().setAction(Action.SKIP).setModel(result).build();

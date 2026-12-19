@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { ChevronLeft, ChevronRight } from 'lucide-react'
-import { agentState, registry, type Agent, type Registry, type Session } from '../../api/types'
+import { registry, type Agent, type Registry, type Session } from '../../api/types'
 import { date, enc, useData } from '../../api/http'
 import { Dialog, Empty, Id, State } from '../../ui/Common'
 import { EventButton } from './Events'
@@ -32,33 +32,16 @@ type Target = Pick<Session, 'conversationId' | 'agentId' | 'userId' | 'scopeLabe
 export function SessionDialog({ id, close, known }: { id: string; close: () => void; known?: Target }) {
   const { data } = useData<Registry>(registry)
   const recent = known ?? data?.recentSessions.find((s) => s.conversationId === id)
-  const agent = data?.agents.find((a) => a.agentId === recent?.agentId)
-  const recentReady = agent && agentState(agent) === 'ready'
-  const history = useData<Session>('/admin/sessions/' + enc(id) + '/messages', !recentReady)
-  const session = recentReady ? recent : history.data
-  const active = data?.agents.find((a) => a.agentId === session?.agentId)
-  const canReadTurns = active && agentState(active) === 'ready'
+  const history = useData<Session>('/admin/sessions/' + enc(id) + '/messages', !recent)
+  const session = recent ?? history.data
   return (
     <Dialog title="会话消息" close={close} wide>
       <div className="row split">
         <strong>{session?.scopeLabel}</strong>
         <Id value={id} />
       </div>
-      {!recentReady && <State q={history} />}
-      {session &&
-        (canReadTurns ? (
-          <Turns session={session} />
-        ) : (
-          <>
-            <p className="warning">Agent 当前不可调用，仅展示最近 20 轮成功问答。</p>
-            {history.data?.messages.map((m, i) => (
-              <div key={i} className="message">
-                <strong>{m.role === 'USER' ? '用户' : 'Agent'}</strong>
-                <pre className="snippet">{m.content}</pre>
-              </div>
-            ))}
-          </>
-        ))}
+      {!recent && <State q={history} />}
+      {session && <Turns session={session} />}
     </Dialog>
   )
 }
@@ -129,19 +112,18 @@ interface Row {
   lastTime: string
 }
 export function HistorySearch({ agents }: { agents: Agent[] }) {
-  const available = agents.filter((a) => agentState(a) === 'ready')
   const [agentId, choose] = useState('')
   const [input, edit] = useState('')
   const [userId, search] = useState('')
   const [offset, page] = useState(0)
   const [opened, open] = useState('')
-  const agent = available.find((a) => a.agentId === agentId)
+  const agent = agents.find((a) => a.agentId === agentId)
   const params = new URLSearchParams({ agentId, userId, offset: String(offset) })
   const q = useData<Row[]>('/sessions?' + params, !!agent && !!userId)
-  if (!available.length)
+  if (!agents.length)
     return (
-      <Empty title="暂无可查询的已发布 Agent">
-        <p>可在最近会话中查看已下线的历史记录。</p>
+      <Empty title="尚未注册 Agent">
+        <p>注册后可按用户查询会话。</p>
       </Empty>
     )
   return (
@@ -165,8 +147,8 @@ export function HistorySearch({ agents }: { agents: Agent[] }) {
             search('')
           }}
         >
-          <option value="">选择已发布的 Agent</option>
-          {available.map((a) => (
+          <option value="">选择 Agent</option>
+          {agents.map((a) => (
             <option key={a.agentId} value={a.agentId}>
               {a.name} · {a.departmentId} · {a.agentId.slice(-6)}
             </option>

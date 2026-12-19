@@ -23,7 +23,7 @@ public class HookAutoConfiguration {
     @ConditionalOnMissingBean
     HookService hookService(KeelHooks hooks, Environment env) throws IOException {
         return new HookService(hooks, env.getRequiredProperty("keel.hooks.port", Integer.class),
-                env.getRequiredProperty("keel.hooks.version"), env.getRequiredProperty("keel.hooks.token"),
+                env.getRequiredProperty("keel.hooks.token"),
                 env.getProperty("keel.hooks.cert", File.class), env.getProperty("keel.hooks.key", File.class));
     }
 }
