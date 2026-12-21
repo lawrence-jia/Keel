@@ -73,4 +73,29 @@ class ChatStreamTest {
             assertEquals("INCOMPLETE_OUTPUT",failure.code());
         }
     }
+
+    @Test void allowsTrailingEmptyUsageChoiceAfterFinishAndRejectsConflictingTail() throws Exception {
+        var reply = read("""
+                data: {"choices":[{"index":0,"delta":{"content":"答案"},"finish_reason":"stop"}]}
+
+                data: {"choices":[{"index":0,"delta":{},"finish_reason":null}],"usage":{"prompt_tokens":11,"completion_tokens":3}}
+
+                data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+                data: [DONE]
+
+                """);
+        assertEquals(List.of("答案"), previews);
+        assertEquals(new LlmClient.LlmReply("答案", List.of(), 11, 3), reply);
+
+        for (String badTail : List.of(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"多余\"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"x\"}]}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}\n\n")) {
+            String stream = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n"
+                    + badTail + "data: [DONE]\n\n";
+            var ex = assertThrows(GlobalErrors.BizException.class, () -> read(stream));
+            assertEquals("INCOMPLETE_OUTPUT", ex.code());
+        }
+    }
 }

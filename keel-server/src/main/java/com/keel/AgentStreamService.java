@@ -53,7 +53,7 @@ public class AgentStreamService {
 
         synchronized void preview(String delta) {
             if (done || delta.isEmpty()) return;
-            trace.output(true);
+            trace.previewed();
             var target = stream;
             if (target != null) target.send("preview",Map.of("runId",id,"sequence",++previewSequence,"delta",delta));
         }

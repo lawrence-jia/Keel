@@ -106,6 +106,7 @@ final class Telemetry {
         private boolean ended;
 
         private long modelStart;
+        private long pendingPreviewAt;
         private boolean sent;
 
         Run(String id, long queued) {
@@ -122,10 +123,28 @@ final class Telemetry {
 
         private long elapsed(long since) { return TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - since); }
 
+        synchronized void previewed() {
+            if (!sent && !ended && pendingPreviewAt == 0) pendingPreviewAt = System.nanoTime();
+        }
+
+        synchronized void discardPreview() {
+            pendingPreviewAt = 0;
+        }
+
+        synchronized void confirmPreview() {
+            long at = pendingPreviewAt;
+            pendingPreviewAt = 0;
+            if (at > 0) recordFirstOutput(true, at);
+        }
+
         synchronized void output(boolean preview) {
+            recordFirstOutput(preview, System.nanoTime());
+        }
+
+        private void recordFirstOutput(boolean preview, long at) {
             if (sent || ended) return;
             sent = true;
-            long latency = elapsed(start);
+            long latency = TimeUnit.NANOSECONDS.toMillis(Math.max(0L, at - start));
             firstOutput.record(latency, Attributes.of(AttributeKey.stringKey("delivery"),preview ? "preview" : "final"));
             record("FIRST_OUTPUT","",null,null,latency,null,0,0);
         }

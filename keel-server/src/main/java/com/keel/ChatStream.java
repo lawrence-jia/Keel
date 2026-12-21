@@ -52,10 +52,20 @@ final class ChatStream {
         }
         for (var choice : chunk.path("choices")) {
             if (choice.path("index").asInt() != 0) continue;
-            if (finished) throw incomplete();
             var delta = choice.path("delta");
             if (delta.hasNonNull("tool_calls") && !delta.get("tool_calls").isArray()) throw incomplete();
-            for (var part : delta.path("tool_calls")) {
+            if (delta.hasNonNull("content") && !delta.get("content").isTextual()) throw incomplete();
+            String content = delta.path("content").asText("");
+            var toolCalls = delta.path("tool_calls");
+            if (finished) {
+                // Some OpenAI-compatible gateways include an empty choices[0] on the trailing usage frame.
+                if (!content.isEmpty() || !toolCalls.isEmpty()) throw incomplete();
+                if (choice.hasNonNull("finish_reason")) {
+                    LlmGatewayClient.checkFinish(choice.get("finish_reason"), !calls.isEmpty());
+                }
+                continue;
+            }
+            for (var part : toolCalls) {
                 int index = part.path("index").asInt(-1);
                 if (index < 0 || index >= 64) throw incomplete();
                 calls.computeIfAbsent(index,k -> new Parts()).add(part);
@@ -65,8 +75,6 @@ final class ChatStream {
                 LlmGatewayClient.checkFinish(choice.get("finish_reason"),!calls.isEmpty());
                 finished = true;
             }
-            if (delta.hasNonNull("content") && !delta.get("content").isTextual()) throw incomplete();
-            String content = delta.path("content").asText("");
             if (!content.isEmpty()) {
                 if ((long)text.length()+content.length() > maxChars) throw incomplete();
                 text.append(content);

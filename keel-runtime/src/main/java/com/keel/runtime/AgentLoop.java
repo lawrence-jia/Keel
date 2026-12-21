@@ -146,7 +146,12 @@ public final class AgentLoop {
             services.authorize(call, call.getName());
             var change = hook(HookRequest.newBuilder().setBeforeTool(call));
             var selected = change.hasCall() ? change.getCall() : call;
-            if (change.hasCall()) services.authorize(selected, call.getName());
+            if (change.hasCall()) {
+                if (selected.getId().isBlank()) throw new IllegalArgumentException("工具调用 ID 无效");
+                if (!selected.getId().equals(call.getId()) && !toolCallIds.add(selected.getId()))
+                    throw new IllegalArgumentException("本轮工具调用 ID 重复");
+                services.authorize(selected, call.getName());
+            }
             if (parallel.contains(call.getName()) && parallel.contains(selected.getName()))
                 independent.set(batch.size());
             batch.add(selected);

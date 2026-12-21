@@ -126,4 +126,26 @@ class LlmGatewayClientTest {
             server.stop(0);
         }
     }
+
+    @Test void non200GatewayResponseThrowsStatusWithoutExposingBody() throws Exception {
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            try (exchange) {
+                exchange.getRequestBody().readAllBytes();
+                byte[] body = "{\"error\":{\"message\":\"upstream-secret-token\"}}".getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(429, body.length);
+                exchange.getResponseBody().write(body);
+            }
+        });
+        server.start();
+        try {
+            var model = new LlmGatewayClient("http://127.0.0.1:" + server.getAddress().getPort(),
+                    "", "test", "", "", true, null, new ObjectMapper(), new RunLimits(100, 4096, 100, 100, 1024));
+            var ex = assertThrows(java.io.IOException.class, () -> model.complete(List.of(), List.of()));
+            assertEquals("LLM gateway HTTP 429", ex.getMessage());
+            assertFalse(ex.getMessage().contains("upstream-secret-token"));
+        } finally {
+            server.stop(0);
+        }
+    }
 }

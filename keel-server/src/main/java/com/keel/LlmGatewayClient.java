@@ -16,6 +16,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.channels.Channels;
+import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.function.Consumer;
 
@@ -26,6 +27,7 @@ import java.util.function.Consumer;
 public class LlmGatewayClient implements LlmClient {
     @Override public boolean configured() { return !endpoint.isBlank() && !modelName.isBlank(); }
 
+    private static final System.Logger LOG = System.getLogger(LlmGatewayClient.class.getName());
     private final String endpoint;
     private final String apiKey;
     private final String alias;
@@ -96,7 +98,13 @@ public class LlmGatewayClient implements LlmClient {
         // On JDK 17 the HTTP body stream can ignore interrupt while waiting for another chunk.
         // An interruptible channel closes the subscription when the Run worker is cancelled.
         try (var input = Channels.newInputStream(Channels.newChannel(resp.body()))) {
-            if (resp.statusCode() != 200) throw new IOException("LLM gateway HTTP " + resp.statusCode());
+            if (resp.statusCode() != 200) {
+                byte[] err = input.readNBytes(512);
+                String snippet = new String(err, StandardCharsets.UTF_8).replaceAll("\\s+", " ").trim();
+                LOG.log(System.Logger.Level.WARNING, "LLM gateway HTTP " + resp.statusCode()
+                        + (snippet.isEmpty() ? "" : ": " + snippet));
+                throw new IOException("LLM gateway HTTP " + resp.statusCode());
+            }
             String type = resp.headers().firstValue("Content-Type").orElse("");
             if (preview != null && type.toLowerCase(Locale.ROOT).startsWith("text/event-stream"))
                 return new ChatStream(mapper,preview,limits.maxAnswerChars()).read(input);

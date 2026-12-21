@@ -98,12 +98,15 @@ record HostedAgentExecutionEngine(MemoryData memory, DefaultMemoryPolicy default
                     var reply = trace.call("agent.model", () -> allowPreview
                             ? model.stream(budget.messages(),offered,preview)
                             : model.complete(budget.messages(),offered));
+                    if (reply.toolCalls().isEmpty()) trace.confirmPreview();
+                    else trace.discardPreview();
                     var result = ModelResult.newBuilder().setContent(Objects.toString(reply.content(), ""))
                             .setUsage(Usage.newBuilder().setInputTokens(reply.inputTokens()).setOutputTokens(reply.outputTokens()));
                     for (var c : reply.toolCalls()) result.addToolCalls(Call.newBuilder().setId(c.id())
                             .setName(c.name()).setArgumentsJson(c.argumentsJson()));
                     return new Inference(result.build(),budget.bytes(),input.size()-budget.messages().size());
                 } catch (Exception ex) {
+                    trace.discardPreview();
                     trace.event("MODEL_FAILED");
                     throw ex;
                 }
