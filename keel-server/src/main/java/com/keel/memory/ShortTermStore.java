@@ -107,7 +107,7 @@ public class ShortTermStore {
         var live = snapshot.versions();
         live.add(EXACT_REVISION);
         // Apply validity before pagination. The cursor is exclusive, newest first.
-        db.query("""
+        var slice = PageSlice.read(db, MemoryPage.HISTORY_FIELD_NUMBER, PageSlice.HISTORY, limit, """
                 SELECT c.generation,c.run_id,q.content,a.content,c.exchanges
                 FROM v_keel_visible_turn c
                 JOIN t_keel_message q ON q.id=c.user_message_id
@@ -115,21 +115,11 @@ public class ShortTermStore {
                 WHERE c.scope=? AND c.conversation_id=? AND c.generation<?
                   AND c.dependencies <@ ?::bigint[] AND (c.revision=? OR NOT (0=ANY(c.dependencies)))
                 ORDER BY c.generation DESC LIMIT ?
-                """, rs -> {
-                    int remaining = 3 * 1024 * 1024; // Leave room for items and episodes.
-                    while (rs.next()) {
-                        var next = turn(rs.getLong(1),rs.getString(2),rs.getString(3),rs.getString(4),rs.getString(5));
-                        remaining -= next.getSerializedSize();
-                        int count = result.getHistoryCount();
-                        if (count == limit || (remaining < 0 && count > 0)) {
-                            result.setNextBefore(result.getHistory(count-1).getSequence());
-                            break;
-                        }
-                        result.addHistory(next);
-                    }
-                    return result;
-                }, request.scope(),request.session(),before == 0 ? Long.MAX_VALUE : before,
-                live.toArray(Long[]::new),snapshot.revision(),limit+1);
+                """, (rs,n) -> turn(rs.getLong(1),rs.getString(2),rs.getString(3),rs.getString(4),rs.getString(5)),
+                request.scope(),request.session(),before == 0 ? Long.MAX_VALUE : before,
+                live.toArray(Long[]::new),snapshot.revision(),(long)limit+1);
+        result.addAllHistory(slice.rows());
+        if (slice.more()) result.setNextBefore(result.getHistory(result.getHistoryCount()-1).getSequence());
     }
 
     // A Hook can bypass default recall and reuse any page. Record its dependency across JVMs.
@@ -137,7 +127,7 @@ public class ShortTermStore {
         if (db.update("""
                 UPDATE t_keel_run SET memory_revision=?
                 WHERE id=? AND scope=? AND conversation_id=? AND status='RUNNING'
-                  AND deadline_at>clock_timestamp() AND (memory_revision IS NULL OR memory_revision=?)
+                  AND (memory_revision IS NULL OR memory_revision=?)
                 """,revision,request.runId(),request.scope(),request.session(),revision) != 1)
             throw new Conflict();
     }

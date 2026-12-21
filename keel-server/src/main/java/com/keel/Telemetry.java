@@ -18,6 +18,7 @@ import org.springframework.stereotype.Component;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.LongAdder;
 
 @Component
 final class Telemetry {
@@ -30,10 +31,11 @@ final class Telemetry {
     });
     private final OpenTelemetrySdk sdk;
     private final io.opentelemetry.api.metrics.LongCounter events, dropped;
-    private final io.opentelemetry.api.metrics.LongCounter tokens;
-    private final io.opentelemetry.api.metrics.DoubleHistogram durations;
+    private final io.opentelemetry.api.metrics.LongCounter tokens, recalls;
+    private final io.opentelemetry.api.metrics.DoubleHistogram durations, queueWait, firstOutput;
+    private final LongAdder hits = new LongAdder(), misses = new LongAdder();
 
-    Telemetry(JdbcTemplate db, @Value("${KEEL_OTLP_URL:}") String endpoint) {
+    Telemetry(JdbcTemplate db, ThreadPoolExecutor executor, @Value("${KEEL_OTLP_URL:}") String endpoint) {
         this.db = db;
         var resource = Resource.getDefault().merge(Resource.create(Attributes.of(AttributeKey.stringKey("service.name"), "keel")));
         var traces = SdkTracerProvider.builder().setResource(resource);
@@ -50,6 +52,15 @@ final class Telemetry {
         dropped = meter.counterBuilder("keel_events_dropped").build();
         tokens = meter.counterBuilder("keel_tokens").build();
         durations = meter.histogramBuilder("keel_duration").setUnit("s").build();
+        queueWait = meter.histogramBuilder("keel_queue_wait").setUnit("ms").build();
+        firstOutput = meter.histogramBuilder("keel_first_output").setUnit("ms").build();
+        recalls = meter.counterBuilder("keel_memory_recalls").build();
+        meter.gaugeBuilder("keel_memory_hit_ratio").setUnit("1").buildWithCallback(value -> {
+            long hit = hits.sum(), total = hit + misses.sum();
+            if (total > 0) value.record((double)hit / total);
+        });
+        meter.gaugeBuilder("keel_queue_depth").ofLongs()
+                .buildWithCallback(value -> value.record(executor.getQueue().size()));
         writer.scheduleWithFixedDelay(this::flush, 100, 100, TimeUnit.MILLISECONDS);
     }
 
@@ -84,29 +95,48 @@ final class Telemetry {
         enqueue(new Object[]{id,"RUN_"+status,-1,"",0,0,0,null,null,null,null});
     }
 
-    Run start(String id) { return new Run(id); }
+    Run start(String id, long queued) { return new Run(id,queued); }
 
     final class Run {
         final String id;
         final Span root;
         final String traceId;
-        final long start = System.nanoTime();
+        final long start;
         private volatile int step = -1;
         private boolean ended;
 
-        private long modelStart, toolStart;
+        private long modelStart;
+        private boolean sent;
 
-        Run(String id) {
+        Run(String id, long queued) {
             this.id = id;
+            this.start = queued;
+            long wait = elapsed(queued);
             root = sdk.getTracer("keel").spanBuilder("agent.run")
                     .setAttribute("run.id", id).startSpan();
             traceId = root.getSpanContext().getTraceId();
             event("RUN_STARTED");
+            queueWait.record(wait);
+            record("QUEUE_WAIT","",null,null,wait,null,0,0);
         }
 
         private long elapsed(long since) { return TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - since); }
 
-        void queued(long since) { record("QUEUE_WAIT", "", null, null, elapsed(since), null, 0, 0); }
+        synchronized void output(boolean preview) {
+            if (sent || ended) return;
+            sent = true;
+            long latency = elapsed(start);
+            firstOutput.record(latency, Attributes.of(AttributeKey.stringKey("delivery"),preview ? "preview" : "final"));
+            record("FIRST_OUTPUT","",null,null,latency,null,0,0);
+        }
+
+        synchronized void recalled(boolean hit) {
+            if (ended) return;
+            (hit ? hits : misses).increment();
+            recalls.add(1,Attributes.of(AttributeKey.stringKey("result"),hit ? "hit" : "miss"));
+            event(hit ? "MEMORY_HIT" : "MEMORY_MISS");
+        }
+
         private Span current() {
             var span = Span.current();
             return traceId.equals(span.getSpanContext().getTraceId()) ? span : root;
@@ -159,20 +189,20 @@ final class Telemetry {
         void event(String kind) { event(kind, ""); }
 
         synchronized void event(String kind, String tool) {
-            if ("TOOL_STARTED".equals(kind)) toolStart = System.nanoTime();
-            Long duration = switch (kind) {
-                case "TOOL_FINISHED", "TOOL_FAILED" -> elapsed(toolStart);
-                case "MODEL_FAILED" -> elapsed(modelStart);
-                default -> null;
-            };
+            Long duration = "MODEL_FAILED".equals(kind) ? elapsed(modelStart) : null;
             record(kind, tool, null, null, duration, null, 0, 0);
+        }
+
+        void toolFinished(String name, long since, boolean success) {
+            record(success ? "TOOL_FINISHED" : "TOOL_FAILED", name, null, null, elapsed(since), null, 0, 0);
         }
 
         private synchronized void record(String kind, String tool, String hook, String action,
                                          Long duration, String source, long in, long out) {
             if (ended) return;
             if (kind.startsWith("RUN_") || kind.startsWith("MODEL_") || kind.startsWith("TOOL_")
-                    || kind.equals("MEMORY_WRITTEN") || kind.equals("HOOK_FAILED")) {
+                    || kind.startsWith("MEMORY_") || kind.equals("HOOK_FAILED")
+                    || kind.equals("QUEUE_WAIT") || kind.equals("FIRST_OUTPUT")) {
                 enqueue(new Object[]{id,kind,step,tool,elapsed(start),in,out,hook,action,duration,source});
             }
             var tags = Attributes.of(AttributeKey.stringKey("kind"),kind);

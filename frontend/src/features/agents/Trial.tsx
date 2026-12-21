@@ -10,12 +10,22 @@ import { EventButton } from '../runs/Events'
 
 const labels = { done: '已完成', offline: '连接中断', cancel: '已取消', error: '执行失败' }
 const stages: Record<string, string> = {
+  queued: '排队中',
+  starting: '开始执行',
   understand: '读取历史与记忆',
   reason: '执行推理',
   tool: '调用工具',
   session: '创建会话',
 }
-export default function Trial({ agent, sessions }: { agent: Agent; sessions: Session[] }) {
+export default function Trial({
+  agent,
+  sessions,
+  maxQueryChars,
+}: {
+  agent: Agent
+  sessions: Session[]
+  maxQueryChars?: number
+}) {
   const [history, show] = useState(false)
   const [query, edit] = useState(''),
     [session, choose] = useState(''),
@@ -116,7 +126,7 @@ export default function Trial({ agent, sessions }: { agent: Agent; sessions: Ses
       <label>
         验证问题
         <textarea
-          maxLength={4000}
+          maxLength={maxQueryChars}
           value={query}
           placeholder="输入一条用于验证的问题"
           disabled={busy}
@@ -143,7 +153,7 @@ export default function Trial({ agent, sessions }: { agent: Agent; sessions: Ses
             onClick={() => start()}
           >
             <Play />
-            {busy ? '运行中…' : '开始验证'}
+            {busy ? (s.stage === 'queued' ? '等待执行…' : '运行中…') : '开始验证'}
           </button>
         )}
       </div>
@@ -151,11 +161,15 @@ export default function Trial({ agent, sessions }: { agent: Agent; sessions: Ses
       {s && (
         <div>
           <strong role="status">
-            {s.status === 'running' ? stages[s.stage || ''] || '正在提交…' : labels[s.status]}
+            {s.status === 'running'
+              ? s.preview
+                ? '正在生成 · 尚未提交'
+                : stages[s.stage || ''] || '正在提交…'
+              : labels[s.status]}
           </strong>
           {s.taskId && <Id value={s.taskId} />}
           <ErrorText value={s.error} />
-          {s.text && <pre className="snippet">{s.text}</pre>}
+          {(s.text || s.preview) && <pre className="snippet">{s.text || s.preview}</pre>}
           {!busy && session && (
             <div className="row trial-links">
               {s.taskId && <EventButton id={s.taskId} />}

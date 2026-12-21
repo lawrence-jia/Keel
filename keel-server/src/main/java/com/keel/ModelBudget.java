@@ -12,10 +12,16 @@ import java.util.*;
 record ModelBudget(List<AgentMessage> messages, int bytes) {
     public static ModelBudget fit(ObjectMapper mapper, List<AgentMessage> messages, List<ToolDescriptor> tools,
                           int limit) throws IOException {
+        return fit(mapper,messages,tools,limit,null);
+    }
+
+    static ModelBudget fit(ObjectMapper mapper, List<AgentMessage> messages, List<ToolDescriptor> tools,
+                           int limit, ModelTokens tokens) throws IOException {
         var input = new ArrayList<>(messages);
         while (true) {
-            int size = mapper.writeValueAsBytes(payload(mapper, input, tools)).length;
-            if (size <= limit) return new ModelBudget(List.copyOf(input), size);
+            byte[] body = mapper.writeValueAsBytes(payload(mapper, input, tools));
+            if (body.length <= limit && (tokens == null || tokens.fits(body)))
+                return new ModelBudget(List.copyOf(input), body.length);
             // Drop a complete old turn, never detach tool results from the assistant's calls.
             int first = -1, next = -1;
             for (int i = 0; i < input.size(); i++) {

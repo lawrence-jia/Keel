@@ -22,10 +22,10 @@ record IndexStore(JdbcTemplate db) {
             .addAllDependencies(Arrays.asList((Long[])rs.getArray(6).getArray())).build();
 
     void validate(ItemQuery q) {
-        if (q.getKind() == ItemKind.UNRECOGNIZED || q.getKey().length() > 100 || q.getBefore() < 0
-                || q.getLimit() < 0 || q.getLimit() > 20
-                || q.hasText() && (q.getText().isBlank() || q.getText().length() > 512)
-                || q.hasSemantic() && (q.getSemantic().isBlank() || q.getSemantic().length() > 4000 || q.getBefore() != 0))
+        if (q.getKind() == ItemKind.UNRECOGNIZED || q.getBefore() < 0 || q.getLimit() < 0
+                || q.getSemanticOffset() < 0 || !q.hasSemantic() && q.getSemanticOffset() != 0
+                || q.hasText() && q.getText().isBlank()
+                || q.hasSemantic() && (q.getSemantic().isBlank() || q.getBefore() != 0))
             throw new IllegalArgumentException("记忆条目查询无效");
     }
 
@@ -44,7 +44,7 @@ record IndexStore(JdbcTemplate db) {
         return sql;
     }
 
-    void lookup(String scope, ItemQuery query, MemoryPage.Builder result) {
+    void lookup(String scope, ItemQuery query, MemoryPage.Builder result, int bytes) {
         var args = new ArrayList<Object>();
         args.add(scope);
         String sql = COLUMNS + " WHERE i.scope=?" + filters(query,args);
@@ -61,9 +61,10 @@ record IndexStore(JdbcTemplate db) {
             args.add(text);
         }
         int limit = limit(query);
-        args.add(limit+1);
-        var rows = db.query(sql + " ORDER BY i.version DESC LIMIT ?",ITEM,args.toArray());
-        if (rows.size() > limit) result.setNextItemBefore(rows.get(limit-1).getVersion());
-        result.addAllItems(rows.subList(0,Math.min(limit,rows.size())));
+        args.add((long)limit+1);
+        var slice = PageSlice.read(db,MemoryPage.ITEMS_FIELD_NUMBER,bytes,limit,
+                sql + " ORDER BY i.version DESC LIMIT ?",ITEM,args.toArray());
+        result.addAllItems(slice.rows());
+        if (slice.more()) result.setNextItemBefore(result.getItems(result.getItemsCount()-1).getVersion());
     }
 }

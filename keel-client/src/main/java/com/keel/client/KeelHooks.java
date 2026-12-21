@@ -100,6 +100,11 @@ public final class KeelHooks {
         return Tool.newBuilder().setName(name).setDescription(description).setSchemaJson(schemaJson).build();
     }
 
+    /** Only for independent, thread-safe department tools, including repeated calls of the same name. */
+    public static Tool parallelTool(String name, String description, String schemaJson) {
+        return tool(name,description,schemaJson).toBuilder().setParallelSafe(true).build();
+    }
+
     public static HookReply proceed() { return HookReply.newBuilder().setAction(Action.CONTINUE).build(); }
     public static HookReply model(ModelResult result) {
         return HookReply.newBuilder().setAction(Action.SKIP).setModel(result).build();

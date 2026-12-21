@@ -6,7 +6,6 @@ import com.keel.AgentRegistry.AgentRecord;
 import com.keel.ServiceAccess.Caller;
 import com.keel.protocol.RunResult;
 import com.keel.protocol.RunStatus;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -32,8 +31,8 @@ public class AgentStreamService {
     private final class Run implements Runnable {
         final String id = "task-" + UUID.randomUUID();
         final String messageId = UUID.randomUUID().toString();
-        final long queued = System.nanoTime();
-        final long deadline = System.currentTimeMillis() + deadlineMs;
+        long queued;
+        int previewSequence;
         final AgentRecord agent;
         final AskInput input;
         volatile Events stream;
@@ -52,30 +51,33 @@ public class AgentStreamService {
             if (!done && target != null) target.send("progress",Map.of("stage",stage));
         }
 
+        synchronized void preview(String delta) {
+            if (done || delta.isEmpty()) return;
+            trace.output(true);
+            var target = stream;
+            if (target != null) target.send("preview",Map.of("runId",id,"sequence",++previewSequence,"delta",delta));
+        }
+
         @Override public void run() {
             try {
                 synchronized (this) {
                     if (active.get(id) != this) return;
                     runner = Thread.currentThread();
-                    trace = telemetry.start(id);
+                    trace = telemetry.start(id,queued);
                     if (db.update("UPDATE t_keel_run SET trace_id=? WHERE id=? AND status='RUNNING'",trace.traceId,id) == 0) {
                         observeTerminal(this);
                         return;
                     }
-                    trace.queued(queued);
                     var target = stream;
                     if (target != null) meta(target,id,input.sessionId(),messageId,trace.traceId);
                 }
-                var output = engine.execute(input,agent,deadline,() -> done,trace,
-                        this::progress);
+                var output = engine.execute(input,agent,() -> done,trace,
+                        this::progress,this::preview);
                 complete(this,output);
             } catch (BizException ex) {
                 fail(this,"FAILED",ex.code(),ex.getMessage());
-            } catch (TimeoutException | java.net.http.HttpTimeoutException ex) {
-                fail(this,"TIMEOUT","TIMEOUT","运行超时");
             } catch (Exception ex) {
-                if (System.currentTimeMillis() >= deadline) fail(this,"TIMEOUT","TIMEOUT","运行超时");
-                else fail(this,"FAILED","EXECUTION_FAILED","执行失败，请查看运行轨迹");
+                fail(this,"FAILED","EXECUTION_FAILED","执行失败，请查看运行轨迹");
             } finally {
                 synchronized (this) { runner = null; }
                 active.remove(id,this);
@@ -90,13 +92,12 @@ public class AgentStreamService {
     private final Telemetry telemetry;
     private final SessionMemory memory;
     private final ThreadPoolExecutor executor;
-    private final long deadlineMs;
+    private final RunLimits limits;
     // Only for cancelling in-flight work. No session state or routing depends on this map.
     private final ConcurrentMap<String,Run> active = new ConcurrentHashMap<>();
 
     AgentStreamService(JdbcTemplate db, TransactionTemplate tx, HostedAgentExecutionEngine engine, SessionMemory memory,
-                       ThreadPoolExecutor executor, AgentRegistry registry, Telemetry telemetry,
-                       @Value("${keel.deadline-ms:45000}") long deadlineMs) {
+                       ThreadPoolExecutor executor, AgentRegistry registry, Telemetry telemetry, RunLimits limits) {
         this.memory = memory;
         this.registry = registry;
         this.telemetry = telemetry;
@@ -104,7 +105,7 @@ public class AgentStreamService {
         this.tx = tx;
         this.engine = engine;
         this.executor = executor;
-        this.deadlineMs = deadlineMs;
+        this.limits = limits;
     }
 
     String createSession(Caller caller, String userId, String agentId) {
@@ -119,7 +120,8 @@ public class AgentStreamService {
 
     void startAsk(Caller caller, AskInput input, Events stream) {
         String question = Objects.toString(input.question(),"").trim();
-        if (question.isEmpty() || question.length() > 4000) throw new BizException("问题不能为空且不能超过 4000 字符");
+        if (question.isEmpty() || question.length() > limits.maxQueryChars())
+            throw new BizException("问题不能为空且不能超过 " + limits.maxQueryChars() + " 字符");
         String request = input.requestId() == null ? UUID.randomUUID().toString() : input.requestId();
         if (!request.matches("[a-zA-Z0-9_-]{1,64}")) throw new BizException("请求标识无效");
         if (input.sessionId() == null || input.sessionId().isBlank()) throw new BizException("缺少 sessionId");
@@ -132,14 +134,28 @@ public class AgentStreamService {
             try {
                 previous = tx.execute(st -> {
                     var existing = begin(run);
-                    if (existing == null) executor.execute(run);
+                    if (existing == null) {
+                        run.queued = System.nanoTime();
+                        executor.execute(run);
+                    }
                     return existing;
                 });
-                if (previous == null) active.put(run.id,run);
-            } catch (RejectedExecutionException ex) {
-                throw new BizException(HttpStatus.TOO_MANY_REQUESTS,"B000429","执行队列已满");
-            } catch (DuplicateKeyException ex) {
-                throw conflict();
+            } catch (RuntimeException ex) {
+                // The transaction can fail at commit after execute() has reserved a slot.
+                // A worker that already dequeued the Run will see it was never activated.
+                executor.remove(run);
+                if (ex instanceof RejectedExecutionException)
+                    throw new BizException(HttpStatus.TOO_MANY_REQUESTS,"B000429","执行队列已满");
+                if (ex instanceof DuplicateKeyException) throw conflict();
+                throw ex;
+            }
+            if (previous == null) {
+                // Publish the cancellable ID after commit and before a worker can send meta.
+                active.put(run.id,run);
+                var target = run.stream;
+                if (target != null) target.send("accepted",Map.of("conversationId",input.sessionId(),
+                        "taskId",run.id,"runId",run.id,"messageId",run.messageId),
+                        RunResult.newBuilder().setRunId(run.id).build());
             }
         }
         if (previous != null) {
@@ -185,26 +201,22 @@ public class AgentStreamService {
         db.update("""
                 INSERT INTO t_keel_run(id,user_id,conversation_id,request_id,request_fingerprint,agent_id,scope,
                     user_message_id,assistant_message_id,status,deadline_at,create_time,update_time)
-                VALUES(?,?,?,?,?,?,?,?,?,'RUNNING',clock_timestamp()+? * interval '1 millisecond',now(),now())
-                """,run.id,q.userId(),sid,q.requestId(),fingerprint,q.agentId(),scope,userMessage,run.messageId,
-                run.deadline-System.currentTimeMillis());
+                VALUES(?,?,?,?,?,?,?,?,?,'RUNNING',NULL,now(),now())
+                """,run.id,q.userId(),sid,q.requestId(),fingerprint,q.agentId(),scope,userMessage,run.messageId);
         return null;
     }
 
     private void complete(Run run, HostedExecutionResult res) throws TimeoutException {
         if (run.done) return;
         boolean committed = Boolean.TRUE.equals(tx.execute(st -> {
-            long remaining = run.deadline - System.currentTimeMillis();
-            if (remaining <= 0) return false;
-            db.queryForObject("SELECT set_config('statement_timeout',?,true)",String.class,remaining + "ms");
             res.persist().run();
             db.update("UPDATE t_keel_message SET content=?,update_time=now() WHERE id=?",res.answer(),run.messageId);
             db.update("UPDATE t_keel_session SET last_time=now(),update_time=now() WHERE conversation_id=?",run.input.sessionId());
-            // A cancellation or deadline during persistence must roll back the entire turn.
+            // A cancellation during persistence must roll back the entire turn.
             if (db.update("""
                     UPDATE t_keel_run SET status='SUCCESS',finished_at=clock_timestamp(),update_time=clock_timestamp()
-                    WHERE id=? AND status='RUNNING' AND deadline_at>clock_timestamp()
-                    """,run.id) == 0 || System.currentTimeMillis() >= run.deadline) {
+                    WHERE id=? AND status='RUNNING'
+                    """,run.id) == 0) {
                 st.setRollbackOnly();
                 return false;
             }
@@ -213,6 +225,7 @@ public class AgentStreamService {
         if (!committed) throw new TimeoutException();
         synchronized (run) {
             run.trace.event("MEMORY_WRITTEN");
+            run.trace.output(false);
             finish(run,"SUCCESS",res.answer(),null,null,true);
         }
     }
@@ -274,15 +287,6 @@ public class AgentStreamService {
                     "SELECT id FROM t_keel_run WHERE id IN (:ids) AND status IN ('CANCELLED','TIMEOUT')",Map.of("ids",ids),String.class);
             ended.forEach(this::signal);
         }
-        for (var run : active.values())
-            if (System.currentTimeMillis() >= run.deadline) fail(run,"TIMEOUT","TIMEOUT","运行超时");
-        // No startup-wide reset. Only reclaim runs whose absolute deadline has passed.
-        var expired = db.queryForList("""
-                UPDATE t_keel_run SET status='TIMEOUT',error_code='TIMEOUT',error_message='运行超时',
-                    finished_at=clock_timestamp(),update_time=clock_timestamp()
-                WHERE status='RUNNING' AND deadline_at<=now() RETURNING id
-                """,String.class);
-        expired.forEach(id -> telemetry.terminal(id,"TIMEOUT"));
     }
 
     private void signal(String id) {

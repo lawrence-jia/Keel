@@ -26,7 +26,8 @@ message QueryRequest {
 message QueryEvent {
   string type = 1;
   string data_json = 2;
-  // Present on meta (identifiers) and the final event (full outcome).
+  // accepted provides a cancellable run_id after admission. meta adds the trace_id
+  // on execution or replay. Only a terminal event contains the full outcome.
   RunResult result = 3;
 }
 enum RunStatus {
@@ -66,6 +67,8 @@ message MemoryRead {
   string query = 3;
   int32 top_k = 4;
   ItemQuery items = 5;
+  // Continue an episode search with the same query and target.
+  int64 episode_offset = 6;
 }
 message ReadMemoryRequest {
   MemoryTarget target = 1;
@@ -99,6 +102,8 @@ message MemoryPage {
   repeated Episode episodes = 5;
   repeated MemoryItem items = 6;
   int64 next_item_before = 7;
+  int64 next_episode_offset = 8;
+  int64 next_semantic_offset = 9;
 }
 message ChangeFactRequest {
   MemoryTarget target = 1;
@@ -120,6 +125,8 @@ message ItemQuery {
   }
   int32 limit = 5;
   int64 before = 6;
+  // Only for semantic lookup. Ordinary item pages still use before.
+  int64 semantic_offset = 7;
 }
 message MemoryItem {
   ItemKind kind = 1;

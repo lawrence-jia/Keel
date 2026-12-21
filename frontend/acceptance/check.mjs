@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict'
+import { createServer } from 'node:http'
+import { once } from 'node:events'
 import { resolve } from 'node:path'
 import { isolated } from './isolated.mjs'
 
@@ -81,6 +83,7 @@ await isolated(async ({ p, base, admin, callback, boot, remote, freePort, discon
   await click('确认注册')
   await p.locator('.trial').waitFor()
   const localId = p.url().split('/').at(-1)
+  assert.equal(await p.locator('.trial textarea').getAttribute('maxlength'), '18000')
   await by('platform').click()
   const read = await issue(false)
   const create = { name: '知识检索助手', departmentId: 'platform' }
@@ -88,6 +91,7 @@ await isolated(async ({ p, base, admin, callback, boot, remote, freePort, discon
   const write = await issue(true)
   assert.equal((await request(read, '/admin/registry')).status, 401)
   assert.equal((await request(write, '/admin/registry')).status, 403)
+  assert.equal((await request(write, '/admin/tasks')).status, 403)
   assert.equal((await request(write, '/agents', { ...create, departmentId: 'other' })).status, 403)
   assert.equal((await request(write, '/agents', create)).status, 200)
   await click('撤销')
@@ -176,7 +180,10 @@ await isolated(async ({ p, base, admin, callback, boot, remote, freePort, discon
   await modal.getByText(/部门工具执行成功/).waitFor()
   await p.keyboard.press('Escape')
   for (let i = 0; i < 50; i++)
-    assert.equal((await request(admin, '/sessions', { userId: 'verify', agentId: agent })).status, 200)
+    assert.equal(
+      (await request(admin, '/sessions', { userId: 'verify', agentId: agent })).status,
+      200,
+    )
   await click('查询会话')
   await click('下一页')
   await by('第 2 页').waitFor()
@@ -225,6 +232,114 @@ await isolated(async ({ p, base, admin, callback, boot, remote, freePort, discon
   await p.getByRole('button', { name: /只看异常/ }).click()
   await shot('errors')
   await p.keyboard.press('Escape')
+  await by('运行记录').click()
+  await click('任务监控')
+  await p.getByLabel('任务状态').selectOption('FAILED')
+  await p.locator('.task-row').filter({ hasText: '接入验证助手' }).waitFor()
+  await shot('failed-tasks')
+  await shot('failed-tasks-mobile', 360, 800)
+  // Leave the polling view before restarting the disposable server with its model gateway.
+  await p.getByRole('link', { name: 'Agent 目录' }).first().click()
+  await by(create.name).waitFor()
+
+  // Hold the final chunk until the browser has actually displayed the provisional answer.
+  let finish
+  const calls = []
+  const gateway = createServer(async (req, res) => {
+    let body = ''
+    for await (const chunk of req) body += chunk
+    const input = JSON.parse(body)
+    calls.push(input)
+    if (!input.stream) {
+      const partial = input.messages.at(-1).content === '测试非流式截断'
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(
+        JSON.stringify({
+          choices: [
+            {
+              message: { content: partial ? '未完成的半句话' : '完整回答' },
+              finish_reason: partial ? 'length' : 'stop',
+            },
+          ],
+        }),
+      )
+      return
+    }
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+    res.write('data: {"choices":[{"delta":{"content":"第一段"}}]}\n\n')
+    finish = () =>
+      res.end(
+        'data: {"choices":[{"delta":{"content":"第二段"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+      )
+  })
+  gateway.listen(0, '127.0.0.1')
+  await once(gateway, 'listening')
+  try {
+    const url = 'http://127.0.0.1:' + gateway.address().port
+    await boot(localId, url, false)
+    await by(create.name).click()
+    const form = p.locator('.trial')
+    const first = p.waitForRequest((req) => req.url().endsWith('/agent/ask'))
+    await trial('测试非流式截断', '执行失败', 'truncation-test')
+    await form.getByText(/模型达到输出上限/).waitFor()
+    assert.equal(await form.locator('pre').count(), 0)
+    const replay = await request(admin, '/agent/ask', (await first).postDataJSON())
+    const events = await replay.text()
+    assert.match(events, /INCOMPLETE_OUTPUT/)
+    assert.match(events, /FAILED/)
+    assert.doesNotMatch(events, /accepted|未完成的半句话|SUCCESS/)
+    assert.equal(calls.length, 1)
+    await trial('继续提问', '完整回答')
+    assert.doesNotMatch(JSON.stringify(calls[1].messages), /测试非流式截断|未完成的半句话/)
+    console.log('PASS truncated JSON, replay without resubmission and clean next-turn context')
+
+    await click('新会话')
+    await boot(localId, url)
+    await form.locator('input').fill('stream-test')
+    await form.locator('textarea').fill('测试分段回答')
+    await click('开始验证')
+    await form.getByText('第一段', { exact: true }).waitFor()
+    await form.getByText(/尚未提交/).waitFor()
+    await shot('preview')
+    finish()
+    await form.getByText('已完成', { exact: true }).waitFor()
+    assert.equal(await form.locator('pre').innerText(), '第一段第二段')
+    await form.locator('textarea').fill('验证从监控中取消')
+    await click('开始验证')
+    await form.getByText('第一段', { exact: true }).waitFor()
+    const n = calls.length
+    await p.getByRole('link', { name: 'Agent 目录' }).first().click()
+    await by(create.name).click()
+    await form.locator('input').fill('queue-test')
+    await form.locator('textarea').fill('在模型执行前取消')
+    await click('开始验证')
+    await form.getByText('排队中', { exact: true }).waitFor()
+    assert.equal(await btn('等待执行…', form).isDisabled(), true)
+    assert.equal(await btn('停止', form).isEnabled(), true)
+    await shot('queued')
+    await click('停止')
+    await form.getByText('已取消', { exact: true }).waitFor()
+    assert.equal(calls.length, n)
+    console.log('PASS trial cancellation while queued, without calling the model')
+    await by('运行记录').click()
+    await click('任务监控')
+    await p.locator('.task-row').filter({ hasText: 'stream-test' }).waitFor()
+    await shot('tasks')
+    await shot('tasks-mobile', 375, 812)
+    await click('取消任务')
+    await accept('确认取消任务')
+    await p.getByLabel('任务状态').selectOption('CANCELLED')
+    await p.locator('.task-row').filter({ hasText: 'stream-test' }).waitFor()
+    await p.locator('.task-row').filter({ hasText: 'queue-test' }).waitFor()
+    assert.equal(calls.length, n)
+    console.log(
+      'PASS incremental preview, committed answer, task monitoring, failure filter and manual cancellation',
+    )
+  } finally {
+    finish?.()
+    gateway.closeAllConnections()
+    gateway.close()
+  }
   await click('退出登录')
   await p.locator('#token').waitFor()
   assert.deepEqual(errors, [])

@@ -21,11 +21,15 @@ public final class AgentLoop {
         void modelFinished(ModelResult result, boolean custom);
         void authorize(Call call, String originalName) throws Exception;
         String execute(Call call, int step) throws Exception;
+        default List<String> executeParallel(List<Call> calls, int step) throws Exception {
+            var results = new ArrayList<String>();
+            for (var call : calls) results.add(execute(call,step));
+            return results;
+        }
         AutoCloseable step(int step);
         void contextBuilt(long since);
     }
 
-    private static final int STEP_LIMIT = 4;
     private static final HookReply PASS = HookReply.newBuilder().setAction(CONTINUE).build();
     private final Services services;
     private final ObjectMapper json;
@@ -38,6 +42,7 @@ public final class AgentLoop {
     private final List<Observation> exchanges = new ArrayList<>();
     private int step, calls, bytes, dropped;
     private final Set<String> toolCallIds = new HashSet<>();
+    private final Set<String> parallel = new HashSet<>();
 
     public AgentLoop(Services services, ObjectMapper json, Set<String> hooks,
                      String query, RunContext context) {
@@ -48,7 +53,9 @@ public final class AgentLoop {
         this.context = context;
     }
 
-    public Answer run() throws Exception {
+    public Answer run() throws Exception { return run(32_000); }
+
+    public Answer run(int maxAnswerChars) throws Exception {
         String answer;
         try {
             initialize();
@@ -57,7 +64,7 @@ public final class AgentLoop {
             answer = end.getMessage();
         }
         answer = finalizeAnswer(answer);
-        if (answer.isBlank() || answer.length() > 16000) throw new IllegalArgumentException("最终回答无效");
+        if (answer.isBlank() || answer.length() > maxAnswerChars) throw new IllegalArgumentException("最终回答无效");
         var proposal = services.proposal();
         if (hooks.contains("beforeMemoryWrite")) {
             var write = MemoryWrite.newBuilder().setQuery(query).setAnswer(answer);
@@ -79,8 +86,10 @@ public final class AgentLoop {
         var question = Question.newBuilder().setQuery(query);
         var start = hook(HookRequest.newBuilder().setOnRunStart(question));
         tools = services.tools(start.getToolsList());
+        for (var t : start.getToolsList()) if (t.getParallelSafe()) parallel.add(t.getName());
         hookTools = hooks.contains("beforeLLM") ? tools.stream()
                 .map(t -> Tool.newBuilder().setName(t.name()).setDescription(t.description())
+                        .setParallelSafe(parallel.contains(t.name()))
                         .setSchemaJson(t.parametersJsonSchema()).build()).toList() : List.of();
         var before = hook(HookRequest.newBuilder().setBeforeRecall(question));
         var recall = services.recall(!before.hasFacts());
@@ -96,14 +105,13 @@ public final class AgentLoop {
     }
 
     private String decide() throws Exception {
-        for (; step < STEP_LIMIT; step++) {
+        for (; ; step++) {
             context.remainingMs();
             try (var scope = services.step(step)) {
                 var answer = decideStep();
                 if (answer != null) return answer;
             }
         }
-        throw new IllegalStateException("超过循环或工具上限");
     }
 
     private String decideStep() throws Exception {
@@ -129,29 +137,40 @@ public final class AgentLoop {
         var after = hook(HookRequest.newBuilder().setAfterLlm(result));
         if (after.hasModel()) result = after.getModel();
         if (result.getToolCallsCount() == 0) return result.getContent();
-        if (step + 1 >= STEP_LIMIT || calls + result.getToolCallsCount() > 64)
-            throw new IllegalStateException("超过循环或工具上限");
+        if (calls + result.getToolCallsCount() > 64)
+            throw new IllegalStateException("超过工具调用上限");
         var batch = new ArrayList<Call>();
+        var independent = new BitSet();
         for (var call : result.getToolCallsList()) {
             if (!toolCallIds.add(call.getId())) throw new IllegalArgumentException("本轮工具调用 ID 重复");
             services.authorize(call, call.getName());
             var change = hook(HookRequest.newBuilder().setBeforeTool(call));
             var selected = change.hasCall() ? change.getCall() : call;
             if (change.hasCall()) services.authorize(selected, call.getName());
+            if (parallel.contains(call.getName()) && parallel.contains(selected.getName()))
+                independent.set(batch.size());
             batch.add(selected);
         }
         messages.add(AgentMessage.assistantToolCalls(result.getContent(), batch.stream().map(Chat::decode).toList()));
-        for (var call : batch) {
+        // A serial tool is a barrier. Before/after hooks and message assembly stay in model order.
+        for (int first = 0; first < batch.size();) {
             context.remainingMs();
-            var observation = services.execute(call, step);
-            calls++;
-            var response = hook(HookRequest.newBuilder().setAfterTool(Observation.newBuilder()
-                    .setCall(call).setContent(observation)));
-            String content = response.hasToolResult() ? response.getToolResult() : observation;
-            exchanges.add(Observation.newBuilder().setCall(call).setContent(content).build());
-            messages.add(AgentMessage.toolResult(call.getId(), call.getName(), content));
+            int end = independent.get(first) ? independent.nextClearBit(first) : first+1;
+            var results = end == first+1 ? List.of(services.execute(batch.get(first),step))
+                    : services.executeParallel(List.copyOf(batch.subList(first,end)),step);
+            for (int i=first; i<end; i++) record(batch.get(i),results.get(i-first));
+            first = end;
         }
         return null;
+    }
+
+    private void record(Call call, String observation) throws Exception {
+        calls++;
+        var response = hook(HookRequest.newBuilder().setAfterTool(Observation.newBuilder()
+                .setCall(call).setContent(observation)));
+        String content = response.hasToolResult() ? response.getToolResult() : observation;
+        exchanges.add(Observation.newBuilder().setCall(call).setContent(content).build());
+        messages.add(AgentMessage.toolResult(call.getId(), call.getName(), content));
     }
 
     private List<AgentMessage> prepare() throws Exception {

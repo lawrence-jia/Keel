@@ -27,7 +27,9 @@ function Register({ close, departments }: { close: () => void; departments: stri
     e.preventDefault()
     if (busy) return
     const body = Object.fromEntries(
-      [...new FormData(e.currentTarget)].map(([k, v]) => [k, String(v).trim()]).filter(([, v]) => v),
+      [...new FormData(e.currentTarget)]
+        .map(([k, v]) => [k, String(v).trim()])
+        .filter(([, v]) => v),
     )
     if (!body.departmentId) return fail('请填写部门 ID。')
     setBusy(true)
@@ -213,7 +215,10 @@ export function Agents({ data }: { data: Registry }) {
                           <Emblem name={a.name} />
                           <div>
                             <Link
-                              to={{ pathname: '/agents/' + enc(a.agentId), search: params.toString() }}
+                              to={{
+                                pathname: '/agents/' + enc(a.agentId),
+                                search: params.toString(),
+                              }}
                             >
                               {a.name}
                             </Link>
@@ -369,7 +374,7 @@ function AgentDetail({ a, data }: { a: Agent; data: Registry }) {
             <Terminal />
             调用验证
           </h2>
-          <Trial agent={a} sessions={data.recentSessions} />
+          <Trial agent={a} sessions={data.recentSessions} maxQueryChars={data.maxQueryChars} />
         </section>
       </div>
       {credentials && a.hookAddress && (

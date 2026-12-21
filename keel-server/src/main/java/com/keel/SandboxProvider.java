@@ -7,7 +7,7 @@ interface SandboxProvider {
             {"type":"object","properties":{"script":{"type":"string"}},"required":["script"]}
             """);
 
-    Lease acquire(long deadline) throws Exception;
+    Lease acquire() throws Exception;
 
     interface Lease extends AutoCloseable {
         String run(String script) throws Exception;

@@ -15,6 +15,7 @@ export interface Session {
   updateTime: string
 }
 export interface Registry {
+  maxQueryChars?: number
   agents: Agent[]
   recentSessions: Session[]
   auditLogs: {

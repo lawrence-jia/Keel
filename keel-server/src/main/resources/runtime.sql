@@ -16,16 +16,19 @@ create table if not exists t_keel_run (
     request_id varchar(64) not null, request_fingerprint varchar(64) not null,
     user_message_id varchar(64) not null, assistant_message_id varchar(64) not null,
     status varchar(16) not null, error_code varchar(32), error_message varchar(255),
-    deadline_at timestamp not null, finished_at timestamp, create_time timestamp not null, update_time timestamp not null,
+    deadline_at timestamp, finished_at timestamp, create_time timestamp not null, update_time timestamp not null,
     unique (agent_id, user_id, request_id)
 );
 create index if not exists idx_run_session on t_keel_run(conversation_id, status);
+create index if not exists idx_run_status_recent on t_keel_run(status, create_time desc, id desc);
+create index if not exists idx_run_recent on t_keel_run(create_time desc, id desc);
 
 alter table t_keel_session add column if not exists agent_id varchar(64);
 alter table t_keel_session add column if not exists context_cutoff bigint not null default 0;
 -- Only explicit Hook reads pin an entire snapshot, including those served by another instance.
 alter table t_keel_run add column if not exists memory_revision bigint;
 alter table t_keel_run add column if not exists trace_id varchar(32);
+alter table t_keel_run alter column deadline_at drop not null;
 create table if not exists t_keel_event (
     sequence bigint generated always as identity primary key,
     run_id varchar(64) not null references t_keel_run(id) on delete cascade,

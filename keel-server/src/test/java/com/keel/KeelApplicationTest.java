@@ -50,6 +50,7 @@ class KeelApplicationTest {
     static final String ADMIN = UUID.randomUUID().toString();
     static final String CALLBACK = UUID.randomUUID().toString();
     @Autowired Telemetry telemetry;
+    @Autowired RunLimits limits;
     @Autowired io.grpc.Server rpc;
     @Autowired com.fasterxml.jackson.databind.ObjectMapper json;
     private HookService department;
@@ -119,7 +120,7 @@ class KeelApplicationTest {
         }
 
         @Bean @Primary SandboxProvider testSandbox() {
-            return deadline -> {
+            return () -> {
                 acquisitions.incrementAndGet();
                 if (!available) throw new java.io.IOException();
                 return new SandboxProvider.Lease() {
@@ -139,7 +140,15 @@ class KeelApplicationTest {
         @Bean @Primary LlmClient testLlmClient() {
             return new LlmClient() {
                 public boolean configured() { return configured; }
-                public LlmReply complete(List<AgentMessage> messages, List<ToolDescriptor> tools, java.time.Duration timeout) {
+                public LlmReply stream(List<AgentMessage> messages, List<ToolDescriptor> tools,
+                                       java.util.function.Consumer<String> preview) {
+                    if ("stream-test".equals(messages.get(messages.size()-1).content())) {
+                        preview.accept("默认");
+                        preview.accept("回答");
+                    }
+                    return complete(messages,tools);
+                }
+                public LlmReply complete(List<AgentMessage> messages, List<ToolDescriptor> tools) {
                     observedLlmInputs.add(List.copyOf(messages));
                     if (messages.stream().noneMatch(m -> m.role() == Role.TOOL)
                             && messages.stream().anyMatch(m -> m.content().equals("请记住币种港元")))
@@ -151,7 +160,7 @@ class KeelApplicationTest {
         }
     }
 
-    private static final String DB = "jdbc:postgresql://127.0.0.1:15432/keel";
+    private static final String DB = System.getProperty("keel.test.db", "jdbc:postgresql://127.0.0.1:15432/keel");
     private static final String SCHEMA = "test_" + UUID.randomUUID().toString().replace("-", "");
 
     private static void executeDdl(String sql) throws SQLException {
@@ -169,7 +178,6 @@ class KeelApplicationTest {
         reg.add("spring.datasource.username", () -> "keel");
         reg.add("spring.datasource.password", () -> "keel_local");
         reg.add("KEEL_MASTER_KEY", () -> Base64.getEncoder().encodeToString(new byte[32]));
-        reg.add("keel.deadline-ms", () -> 3000);
         reg.add("keel.grpc-port", () -> 0);
     }
 
@@ -417,7 +425,9 @@ class KeelApplicationTest {
 
     @Test void sessionsAreIssuedBoundAndReusableAcrossTurns() throws Exception {
         assertTrue(executor.getPoolSize() >= executor.getCorePoolSize());
-        assertEquals(128,executor.getQueue().remainingCapacity());
+        assertEquals(16,executor.getCorePoolSize());
+        assertEquals(32,executor.getMaximumPoolSize());
+        assertEquals(32,executor.getQueue().remainingCapacity());
         String id = create(), other = create();
         assertThrows(StatusRuntimeException.class, () -> session("unregistered"));
 
@@ -444,7 +454,10 @@ class KeelApplicationTest {
         assertTrue(observedLlmInputs.get(1).toString().contains("第一轮"));
         assertFalse(observedLlmInputs.get(2).toString().contains("第一轮"));
         assertEquals(0,acquisitions.get());
-        assertEquals(0,count("t_keel_event WHERE kind='QUEUE_WAIT'"));
+        assertEquals(3,count("t_keel_event WHERE kind='QUEUE_WAIT' AND duration_ms>=0"));
+        assertEquals(3,count("t_keel_event WHERE kind='FIRST_OUTPUT' AND duration_ms>=0"));
+        assertEquals(2,count("t_keel_event WHERE kind='MEMORY_MISS'"));
+        assertEquals(1,count("t_keel_event WHERE kind='MEMORY_HIT'"));
         assertEquals(3,count("t_keel_event WHERE kind='MEMORY_WRITTEN'"));
     }
 
@@ -667,7 +680,7 @@ class KeelApplicationTest {
                 var result = ask(id,session);
                 String expected = switch (script) {
                     case "ok" -> "SUCCESS";
-                    case "timeout" -> "TIMEOUT";
+                    case "timeout" -> "FAILED";
                     default -> "FAILED";
                 };
                 assertTrue(result.contains(expected),result);
@@ -728,18 +741,26 @@ class KeelApplicationTest {
         assertEquals(2,callbacks.size());
     }
 
-    @Test void noSideEffectReplayAfterHookDeadline() throws Exception {
+    @Test void cancellationStopsAnInFlightToolWithoutReplayingIt() throws Exception {
         String id = create();
         remote(id,"beforeLLM","executeTool");
+        String sid = session(id);
+        var entered = new CountDownLatch(1);
         behavior = req -> {
             if (!req.hasExecuteTool()) return lookupStep(req);
-            var done = new CountDownLatch(1);
-            io.grpc.Context.current().addListener(ctx -> done.countDown(),Runnable::run);
-            try { done.await(5,TimeUnit.SECONDS); }
+            entered.countDown();
+            try { Thread.sleep(10000); }
             catch (InterruptedException e) { Thread.currentThread().interrupt(); }
             return pass();
         };
-        assertTrue(ask(id,session(id)).contains("TIMEOUT"));
+        var task = CompletableFuture.supplyAsync(() -> {
+            try { return ask(id,sid); }
+            catch (Exception ex) { throw new CompletionException(ex); }
+        });
+        assertTrue(entered.await(2,TimeUnit.SECONDS));
+        String run = jdbc.queryForObject("SELECT id FROM t_keel_run WHERE conversation_id=?",String.class,sid);
+        post("agent/stop?taskId="+run,Map.of());
+        assertTrue(task.get(2,TimeUnit.SECONDS).contains("CANCELLED"));
         assertEquals(1,callbacks.stream().filter(HookRequest::hasExecuteTool).count());
         assertTrue(observedLlmInputs.isEmpty());
         assertEquals(0,count("t_keel_context_turn"));
@@ -761,8 +782,33 @@ class KeelApplicationTest {
                 catch (InterruptedException e) { Thread.currentThread().interrupt(); }
             });
             assertTrue(busy.await(2,TimeUnit.SECONDS));
-            var queued = client.query("u-admin",id,first,"queued");
-            for (int i=0;i<100 && executor.getQueue().isEmpty();i++) Thread.sleep(10);
+            // Force a failure at COMMIT, after the Run has been submitted to the busy pool.
+            jdbc.execute("""
+                    ALTER TABLE t_keel_run ADD CONSTRAINT reject_admission
+                    FOREIGN KEY (request_id) REFERENCES t_keel_session(conversation_id)
+                    DEFERRABLE INITIALLY DEFERRED
+                    """);
+            try {
+                assertThrows(StatusRuntimeException.class,
+                        () -> client.query("u-admin",id,first,"rollback","no-session").hasNext());
+                assertEquals(0,count("t_keel_run"));
+                assertEquals(0,count("t_keel_message"));
+                assertTrue(executor.getQueue().isEmpty(),"rolled-back admission retained a queue slot");
+            } finally {
+                jdbc.execute("ALTER TABLE t_keel_run DROP CONSTRAINT reject_admission");
+            }
+            var queued = client.query("u-admin",id,first,"queued","queue-1");
+            var accepted = queued.next();
+            assertEquals("accepted",accepted.getType());
+            String run = accepted.getResult().getRunId();
+            assertFalse(run.isBlank());
+            assertEquals(run,json.readTree(accepted.getDataJson()).path("taskId").asText());
+            assertTrue(accepted.getResult().getTraceId().isEmpty());
+            var queuedContext = ExecutionContext.newBuilder().setRunId(run).setUserId("u-admin")
+                    .setAgentId(id).setSessionId(first).setRemainingMs(Long.MAX_VALUE).build();
+            var denied = assertThrows(StatusRuntimeException.class,() -> client.readMemory(queuedContext));
+            assertEquals(io.grpc.Status.Code.PERMISSION_DENIED,denied.getStatus().getCode());
+            assertEquals(0,count("t_keel_run WHERE memory_revision IS NOT NULL"));
             assertEquals(1,executor.getQueue().size());
             while (executor.getQueue().remainingCapacity()>0) executor.execute(filler);
             var rejected = assertThrows(StatusRuntimeException.class,
@@ -771,13 +817,27 @@ class KeelApplicationTest {
             assertEquals(0,count("t_keel_run WHERE request_id='retry'"));
             assertEquals(0,count("t_keel_message WHERE content='rejected'"));
             assertEquals("",jdbc.queryForObject("SELECT title FROM t_keel_session WHERE conversation_id=?",String.class,second));
-            String run = jdbc.queryForObject("SELECT id FROM t_keel_run WHERE status='RUNNING'",String.class);
-            post("agent/stop?taskId="+run,Map.of());
-            assertEquals("cancel",queued.next().getType());
+            var tasks = http.send(HttpRequest.newBuilder(URI.create(base()+"/api/keel/admin/tasks?status=QUEUED&agentId="+id))
+                    .header("Authorization","Bearer "+ADMIN).GET().build(),HttpResponse.BodyHandlers.ofString());
+            var page = json.readTree(tasks.body()).get("data");
+            assertEquals(1,page.path("queued").asInt());
+            assertEquals("QUEUED",page.at("/tasks/0/status").asText());
+            assertEquals(run,page.at("/tasks/0/runId").asText());
+            client.cancel(run);
+            var cancelled = queued.next();
+            assertEquals("cancel",cancelled.getType());
+            assertEquals(run,cancelled.getResult().getRunId());
+            assertEquals(RunStatus.CANCELLED,cancelled.getResult().getStatus());
+            assertTrue(cancelled.getResult().getTraceId().isEmpty());
+            assertFalse(queued.hasNext());
             assertEquals(1,executor.getQueue().remainingCapacity());
+            var replay = client.query("u-admin",id,first,"queued","queue-1");
+            assertEquals("meta",replay.next().getType());
+            assertEquals(cancelled,replay.next());
+            assertFalse(replay.hasNext());
             assertTrue(observedLlmInputs.isEmpty());
         } finally {
-            executor.getQueue().removeIf(runnable -> runnable == filler);
+            while (executor.remove(filler)) { /* Return all reserved queue slots. */ }
             executor.setMaximumPoolSize(max);
             release.countDown();
         }
@@ -815,25 +875,25 @@ class KeelApplicationTest {
         assertEquals(1,count("t_keel_message WHERE role='assistant' AND content<>''"));
     }
 
-    @Test void slowPersistenceCannotCommitAfterDeadline() throws Exception {
+    @Test void slowPersistenceCanCommitWithoutRunDeadline() throws Exception {
         String id = create();
         String sid = session(id);
         jdbc.execute("CREATE FUNCTION slow_write() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN PERFORM pg_sleep(4); RETURN NEW; END$$");
         jdbc.execute("CREATE TRIGGER slow_save BEFORE INSERT ON t_keel_context_turn FOR EACH ROW EXECUTE FUNCTION slow_write()");
         try {
-            assertTrue(ask(id,sid).contains("TIMEOUT"));
-            assertEquals(1,count("t_keel_run WHERE status='TIMEOUT'"));
-            assertEquals(0,count("t_keel_context_turn"));
-            assertEquals(0,count("t_keel_message WHERE role='assistant' AND content<>''"));
-            assertEquals(0,count("t_keel_event WHERE kind IN ('RUN_SUCCESS','MEMORY_WRITTEN')"));
+            assertTrue(ask(id,sid).contains("SUCCESS"));
+            assertEquals(1,count("t_keel_run WHERE status='SUCCESS'"));
+            assertEquals(1,count("t_keel_context_turn"));
+            assertEquals(1,count("t_keel_message WHERE role='assistant' AND content<>''"));
         } finally {
             jdbc.execute("DROP TRIGGER slow_save ON t_keel_context_turn");
             jdbc.execute("DROP FUNCTION slow_write()");
         }
         assertTrue(query(id,sid,"next").contains("默认回答"));
-        assertEquals(1,count("t_keel_context_turn"));
-        assertFalse(observedLlmInputs.get(1).toString().contains("private-input"));
-        assertEquals(List.of("next","默认回答"),registry.getSessionTrace(sid).messages().stream().map(AgentMessage::content).toList());
+        assertEquals(2,count("t_keel_context_turn"));
+        assertTrue(observedLlmInputs.get(1).toString().contains("private-input"));
+        assertEquals(List.of("private-input","默认回答","next","默认回答"),
+                registry.getSessionTrace(sid).messages().stream().map(AgentMessage::content).toList());
     }
 
     @Autowired KeelHooks local;
@@ -868,8 +928,11 @@ class KeelApplicationTest {
             behavior = req -> {
                 if (req.hasBeforeLlm()) return answer("personalized");
                 var ctx = req.getContext();
-                assertThrows(StatusRuntimeException.class, () ->
-                        access.readMemory(ctx.toBuilder().setSessionId(other).build()));
+                for (var invalid : List.of(ctx.toBuilder().setSessionId(other).build(),
+                        ctx.toBuilder().setUserId("stranger").build())) {
+                    var denied = assertThrows(StatusRuntimeException.class,() -> access.readMemory(invalid));
+                    assertEquals(io.grpc.Status.Code.PERMISSION_DENIED,denied.getStatus().getCode());
+                }
                 var query = ItemQuery.newBuilder().setKind(ItemKind.DOCUMENT).setKey("notes");
                 var page = access.readMemory(ctx,MemoryRead.newBuilder().setItems(query).build());
                 assertEquals("notes",page.getItems(0).getKey());
@@ -884,7 +947,8 @@ class KeelApplicationTest {
             assertTrue(input.contains("French") && input.contains("custom"));
             assertFalse(input.contains("language"));
             var expired = callbacks.get(0).getContext();
-            assertThrows(StatusRuntimeException.class, () -> access.readMemory(expired));
+            var denied = assertThrows(StatusRuntimeException.class, () -> access.readMemory(expired));
+            assertEquals(io.grpc.Status.Code.PERMISSION_DENIED,denied.getStatus().getCode());
             var options = MemoryRead.newBuilder().setHistoryLimit(5).build();
             assertEquals(1,client.readMemory("u-admin",id,sid,options).getHistoryCount());
             client.deleteFact("u-admin",id,other,2,"language");
@@ -950,8 +1014,14 @@ class KeelApplicationTest {
             assertThrows(StatusRuntimeException.class, () -> denied.putFact("u-admin",id,sid,0,"k","v"));
             assertThrows(StatusRuntimeException.class, () -> client.readMemory("stranger",id,sid,options));
             assertThrows(StatusRuntimeException.class, () -> client.putFact("u-admin",other,sid,0,"k","v"));
-            assertThrows(StatusRuntimeException.class, () -> client.readMemory("u-admin",id,sid,
+            assertDoesNotThrow(() -> client.readMemory("u-admin",id,sid,
                     options.toBuilder().setHistoryLimit(21).build()));
+            for (var invalid : List.of(options.toBuilder().setEpisodeOffset(1).build(),
+                    options.toBuilder().setTopK(1).setQuery(" ").build())) {
+                var bad = assertThrows(StatusRuntimeException.class,
+                        () -> client.readMemory("u-admin",id,sid,invalid));
+                assertEquals(io.grpc.Status.Code.INVALID_ARGUMENT,bad.getStatus().getCode());
+            }
             assertEquals(0,client.readMemory("u-admin",id,sid,options).getRevision());
             for (int i=1;i<=3;i++) client.ask("u-admin",id,sid,"turn-"+i);
             var first = client.readMemory("u-admin",id,sid,options);
@@ -1003,6 +1073,132 @@ class KeelApplicationTest {
             assertEquals(turns.stream().map(MemoryTurn::getSequence).sorted(Comparator.reverseOrder()).toList(),
                     turns.stream().map(MemoryTurn::getSequence).toList());
         }
+    }
+
+    @Test void combinedMemoryPageRespectsGrpcAndResumesAtFirstExcludedDocument() throws Exception {
+        String id = create(), sid = session(id);
+        try (var c = KeelClient.local(rpc.getPort(),"service-one")) {
+            c.putFact("u-admin",id,sid,0,"language","中文");
+            for (int i=0;i<4;i++) c.ask("u-admin",id,sid,"问".repeat(15000)+i);
+            var content = json.writeValueAsString("abcd ".repeat(3200));
+            for (int i=1;i<=270;i++) c.putItem("u-admin",id,sid,document("doc"+i,content));
+            var items = ItemQuery.newBuilder().setKind(ItemKind.DOCUMENT).setLimit(Integer.MAX_VALUE);
+            var read = MemoryRead.newBuilder().setHistoryLimit(Integer.MAX_VALUE).setItems(items);
+            var page = c.readMemory("u-admin",id,sid,read.build());
+            assertEquals(4,page.getHistoryCount());
+            assertEquals("中文",page.getFactsOrThrow("language"));
+            assertTrue(page.getSerializedSize() < 4*1024*1024);
+            assertTrue(page.getNextItemBefore()>0);
+            var next = c.readMemory("u-admin",id,sid,read.setHistoryLimit(0)
+                    .setItems(items.setBefore(page.getNextItemBefore())).build());
+            assertEquals(0,next.getNextItemBefore());
+            var all = new ArrayList<>(page.getItemsList());
+            all.addAll(next.getItemsList());
+            assertEquals(270,all.size());
+            for (int i=0;i<270;i++) assertEquals("doc"+(270-i),all.get(i).getKey());
+        }
+    }
+
+    @Test void previewsAreNotReplayedAndCannotBypassAnAnswerFilterOrACommitFailure() throws Exception {
+        String id = create(), sid = session(id);
+        try (var c = KeelClient.local(rpc.getPort(),"service-one")) {
+            var types = new ArrayList<String>();
+            c.query("u-admin",id,sid,"stream-test","first").forEachRemaining(e -> types.add(e.getType()));
+            assertEquals(List.of("accepted","meta","progress","progress","preview","preview","message","finish"),types);
+            types.clear();
+            c.query("u-admin",id,sid,"stream-test","first").forEachRemaining(e -> types.add(e.getType()));
+            assertEquals(List.of("meta","message","finish"),types);
+            jdbc.execute("ALTER TABLE t_keel_context_turn ADD CONSTRAINT reject_preview CHECK(false) NOT VALID");
+            try {
+                types.clear();
+                c.query("u-admin",id,sid,"stream-test").forEachRemaining(e -> types.add(e.getType()));
+                assertTrue(types.contains("preview"));
+                assertFalse(types.contains("message"));
+                assertEquals("error",types.get(types.size()-1));
+                assertEquals(1,count("t_keel_context_turn"));
+            } finally { jdbc.execute("ALTER TABLE t_keel_context_turn DROP CONSTRAINT reject_preview"); }
+            remote(id,"onRunFinish");
+            behavior = req -> HookReply.newBuilder().setAction(MODIFY).setAnswer("已处理").build();
+            var output = query(id,sid,"stream-test");
+            assertFalse(output.contains("preview") || output.contains("默认"));
+            assertTrue(output.contains("已处理"));
+        }
+    }
+
+    private static HookReply independentLookups() {
+        var pairs = ModelResult.newBuilder();
+        for (String key : List.of("first","second"))
+            pairs.addToolCalls(Call.newBuilder().setName("lookup").setId(key).setArgumentsJson("{\"id\":\""+key+"\"}"));
+        return KeelHooks.model(pairs.build());
+    }
+
+    @Test void failedOrCancelledParallelCallsStopTheirSiblingsAndNeverCommit() throws Exception {
+        String id = create(), sid = session(id);
+        remote(id,"onRunStart","beforeLLM","executeTool","afterTool");
+        try (var client = KeelClient.local(rpc.getPort(),ADMIN)) {
+            for (boolean cancel : List.of(false,true)) {
+                var started = new CountDownLatch(2);
+                var interrupted = new CountDownLatch(cancel ? 2 : 1);
+                behavior = req -> switch (req.getInputCase()) {
+                    case ON_RUN_START -> KeelHooks.start("",KeelHooks.parallelTool("lookup","查询",lookup().getSchemaJson()));
+                    case BEFORE_LLM -> independentLookups();
+                    case EXECUTE_TOOL -> {
+                        boolean fail = !cancel && req.getExecuteTool().getId().equals("first");
+                        if (!fail) io.grpc.Context.current().addListener(c -> interrupted.countDown(),Runnable::run);
+                        started.countDown();
+                        try {
+                            if (!started.await(3,TimeUnit.SECONDS) || fail) throw new IllegalStateException();
+                            interrupted.await(5,TimeUnit.SECONDS);
+                        } catch (InterruptedException e) { throw new IllegalStateException(e); }
+                        yield KeelHooks.toolResult("late");
+                    }
+                    default -> pass();
+                };
+                var events = client.query("u-admin",id,sid,"parallel");
+                String run = events.next().getResult().getRunId();
+                assertTrue(started.await(3,TimeUnit.SECONDS));
+                if (cancel) client.cancel(run);
+                var last = com.keel.protocol.RunResult.getDefaultInstance();
+                while (events.hasNext()) last = events.next().getResult();
+                assertEquals(cancel ? RunStatus.CANCELLED : RunStatus.FAILED,last.getStatus());
+                assertTrue(interrupted.await(2,TimeUnit.SECONDS));
+                assertEquals(0,count("t_keel_context_turn"));
+                assertFalse(callbacks.stream().anyMatch(HookRequest::hasAfterTool));
+            }
+        }
+    }
+
+    @Test void independentCallsOverlapButResultsAndHooksKeepModelOrder() throws Exception {
+        String id = create(), sid = session(id);
+        remote(id,"onRunStart","beforeLLM","executeTool","afterTool");
+        var gate = new CountDownLatch(2);
+        var second = new CountDownLatch(1);
+        behavior = req -> switch(req.getInputCase()) {
+            case ON_RUN_START -> KeelHooks.start("",KeelHooks.parallelTool("lookup","查询",lookup().getSchemaJson()));
+            case BEFORE_LLM -> req.getContext().getStep()==0 ? independentLookups() : answer("done");
+            case EXECUTE_TOOL -> {
+                String key = req.getExecuteTool().getId();
+                gate.countDown();
+                try {
+                    if (!gate.await(3,TimeUnit.SECONDS)) throw new IllegalStateException("serial execution");
+                    if (key.equals("first")) {
+                        if (!second.await(3,TimeUnit.SECONDS)) throw new IllegalStateException();
+                    } else second.countDown();
+                } catch (InterruptedException e) { throw new IllegalStateException(e); }
+                yield KeelHooks.toolResult(key);
+            }
+            default -> pass();
+        };
+        assertTrue(query(id,sid,"batch").contains("done"));
+        assertEquals(List.of("first","second"),callbacks.stream().filter(HookRequest::hasAfterTool)
+                .map(r -> r.getAfterTool().getContent()).toList());
+        var model = callbacks.stream().filter(HookRequest::hasBeforeLlm).skip(1).findFirst().orElseThrow();
+        assertEquals(List.of("first","second"),model.getBeforeLlm().getMessages().getItemsList().stream()
+                .filter(m -> m.getRole()==ChatMessage.Role.TOOL).map(ChatMessage::getContent).toList());
+        assertEquals(2,count("t_keel_event WHERE kind='TOOL_FINISHED' AND duration_ms>=0"));
+        behavior = req -> req.hasOnRunStart() ? KeelHooks.start("",KeelHooks.builtin("sandbox_shell")
+                .toBuilder().setParallelSafe(true).build()) : pass();
+        assertTrue(ask(id,sid).contains("FAILED"));
     }
 
     private MemoryItem document(String key, String json) {
@@ -1111,8 +1307,11 @@ class KeelApplicationTest {
                         c.putItem("u-admin",id,s,document("d",invalid)));
                 assertEquals(io.grpc.Status.Code.INVALID_ARGUMENT,error.getStatus().getCode());
             }
-            var bad = MemoryRead.newBuilder().setItems(ItemQuery.newBuilder().setLimit(21)).build();
-            assertThrows(StatusRuntimeException.class, () -> c.readMemory("u-admin",id,s,bad));
+            var largeQuery = MemoryRead.newBuilder().setHistoryLimit(1000)
+                    .setTopK(1000).setQuery("查询".repeat(3000))
+                    .setItems(ItemQuery.newBuilder().setLimit(1000)
+                            .setText("文本".repeat(1000))).build();
+            assertDoesNotThrow(() -> c.readMemory("u-admin",id,s,largeQuery));
             assertEquals(0,count("t_keel_memory"));
         }
     }
@@ -1314,19 +1513,6 @@ class KeelApplicationTest {
         } finally { jdbc.execute("ALTER TABLE t_keel_event DROP CONSTRAINT reject_events"); }
         assertTrue(query(id,sid,"after").contains("ok"));
         assertEquals(1,count("t_keel_event WHERE kind='RUN_SUCCESS'"));
-    }
-
-    @Test void expiryOnlyReclaimsOverdueRuns() throws Exception {
-        var id = create();
-        var session = session(id);
-        query(id,session,"old");
-        jdbc.update("UPDATE t_keel_run SET status='RUNNING',deadline_at=now()+interval '1 minute'");
-        streams.expire();
-        assertEquals(1,count("t_keel_run WHERE status='RUNNING'"));
-        jdbc.update("UPDATE t_keel_run SET deadline_at=now()-interval '1 second'");
-        streams.expire();
-        assertEquals(1,count("t_keel_run WHERE status='TIMEOUT'"));
-        assertTrue(query(id,session,"next").contains("默认回答"));
     }
 
     @Test void springBootExposesOnlyTheConfiguredHooksWithoutRegistration() throws Exception {
@@ -1534,14 +1720,33 @@ class KeelApplicationTest {
         assertEquals(2,count("t_keel_context_turn"));
     }
 
+    @Test void largeTurnsKeepTheSameQueryAnswerAndHistoryBoundaries() throws Exception {
+        String id = create();
+        remote(id,"beforeLLM");
+        String session = session(id);
+        String question = "问".repeat(limits.maxQueryChars());
+        String reply = "答".repeat(limits.maxAnswerChars());
+        behavior = req -> answer(reply);
+        try (var client = KeelClient.local(rpc.getPort(),"service-one")) {
+            assertEquals(reply, client.ask("u-admin", id, session, question));
+            behavior = req -> answer("继续");
+            assertEquals("继续", client.ask("u-admin", id, session, "下一轮"));
+            assertTrue(callbacks.get(1).getBeforeLlm().getMessages().getItemsList().stream()
+                    .anyMatch(msg -> reply.equals(msg.getContent())));
+            assertThrows(io.grpc.StatusRuntimeException.class, () -> client.ask("u-admin", id, session, question + "x"));
+            behavior = req -> answer(reply + "x");
+            assertEquals(RunStatus.FAILED, client.execute("u-admin", id, session, "超限").getStatus());
+        }
+    }
+
     @Test void defaultModelBudgetAppliesOnlyAfterTheCustomModelDecision() throws Exception {
         String id = create();
         remote(id,"beforeLLM","executeTool");
-        String large = "X".repeat(66_000);
+        String large = "X".repeat(limits.maxInputBytes());
         behavior = req -> req.hasExecuteTool() ? KeelHooks.toolResult(large) : lookupStep(req);
         assertTrue(query(id,session(id),"custom").contains("done"));
         assertTrue(callbacks.get(2).getBeforeLlm().toString().contains(large));
-        assertTrue(memory.listRuns(null,1).get(0).inputBytes() > 66_000);
+        assertTrue(memory.listRuns(null,1).get(0).inputBytes() > large.length());
         behavior = req -> req.hasExecuteTool() ? KeelHooks.toolResult(large)
                 : req.getContext().getStep() == 0 ? lookupStep(req) : pass();
         assertTrue(ask(id,session(id)).contains("FAILED"));
@@ -1592,6 +1797,22 @@ class KeelApplicationTest {
         assertEquals(404,post("agents/"+id+"/unpublish",Map.of(),ADMIN).statusCode());
     }
 
+    @Test void sdkPreservesSubMillisecondTimeoutsAndRejectsNegativeDurations() throws Exception {
+        String id = create(), sid = session(id);
+        var channel = io.grpc.ManagedChannelBuilder.forAddress("127.0.0.1",rpc.getPort()).usePlaintext().build();
+        try {
+            assertThrows(IllegalArgumentException.class,() ->
+                    new KeelClient(channel,ADMIN,java.time.Duration.ofNanos(-1)));
+            try (var client = new KeelClient(channel,ADMIN,java.time.Duration.ofNanos(1))) {
+                var expired = assertThrows(StatusRuntimeException.class,() -> client.ask("u-admin",id,sid,"expired"));
+                assertEquals(io.grpc.Status.Code.DEADLINE_EXCEEDED,expired.getStatus().getCode());
+            }
+            try (var client = new KeelClient(channel,ADMIN,java.time.Duration.ZERO)) {
+                assertEquals("默认回答",client.ask("u-admin",id,sid,"no timeout"));
+            }
+        } finally { channel.shutdownNow(); }
+    }
+
     @Test void sdkReplaysTypedResultsWithTheSameTraceAndReportsFailures() throws Exception {
         String id = create();
         remote(id,"beforeLLM");
@@ -1632,7 +1853,13 @@ class KeelApplicationTest {
         try (var client = KeelClient.local(rpc.getPort(),"service-one");
              var other = KeelClient.local(rpc.getPort(),"other")) {
             var events = client.query("u-admin",id,sid,"stop","cancel-1");
-            var meta = events.next().getResult();
+            var accepted = events.next();
+            assertEquals("accepted",accepted.getType());
+            var started = events.next();
+            assertEquals("meta",started.getType());
+            var meta = started.getResult();
+            assertEquals(accepted.getResult().getRunId(),meta.getRunId());
+            assertEquals(32,meta.getTraceId().length());
             assertFalse(meta.getRunId().isEmpty());
             var denied = assertThrows(StatusRuntimeException.class, () -> other.cancel(meta.getRunId()));
             assertEquals(io.grpc.Status.Code.NOT_FOUND,denied.getStatus().getCode());

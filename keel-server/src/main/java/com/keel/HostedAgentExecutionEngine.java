@@ -10,11 +10,9 @@ import com.keel.memory.DefaultMemoryPolicy;
 import com.keel.runtime.AgentLoop;
 import com.keel.runtime.RunContext;
 import com.keel.runtime.AgentLoop.*;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
-import java.time.Duration;
 import java.util.*;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -22,20 +20,23 @@ import java.util.function.Consumer;
 @Service
 record HostedAgentExecutionEngine(MemoryData memory, DefaultMemoryPolicy defaults,
                                   JdbcTemplate db, ObjectMapper mapper, HookFinder finder,
-                                  LlmClient model, SandboxProvider sandbox,
-                                  @Value("${keel.max-input-bytes}") int inputLimit) {
+                                  LlmClient model, SandboxProvider sandbox, RunLimits limits,
+                                  ModelTokens tokens, ParallelTools parallelTools) {
     record HostedExecutionResult(String answer, Runnable persist) {}
 
-    HostedExecutionResult execute(AgentStreamService.AskInput input, AgentRecord agent, long deadline,
-                                  BooleanSupplier cancelled, Telemetry.Run trace, Consumer<String> progress) throws Exception {
+    HostedExecutionResult execute(AgentStreamService.AskInput input, AgentRecord agent,
+                                  BooleanSupplier cancelled, Telemetry.Run trace, Consumer<String> progress,
+                                  Consumer<String> preview) throws Exception {
         String question = input.question(), sessionId = input.sessionId();
         String scope = AgentRegistry.computeScope(input.userId(), agent.agentId());
         var ids = ExecutionContext.newBuilder().setRunId(trace.id).setTraceId(trace.traceId)
                 .setRequestId(input.requestId()).setUserId(input.userId()).setAgentId(agent.agentId())
                 .setDepartmentId(agent.departmentId()).setSessionId(sessionId).build();
 
-        var context = new RunContext(ids, deadline, cancelled);
+        var context = new RunContext(ids, cancelled);
         var hooks = finder.find(agent.hookAddress(), context, trace);
+        // Never show raw text before a department has had a chance to redact or replace it.
+        boolean allowPreview = Collections.disjoint(hooks.stages(),Set.of("afterLLM","onRunFinish","beforeMemoryWrite"));
         var request = new Request(scope,sessionId,trace.id,question);
         var services = new Services() {
             Context snapshot;
@@ -64,6 +65,7 @@ record HostedAgentExecutionEngine(MemoryData memory, DefaultMemoryPolicy default
                 var messages = new ArrayList<AgentMessage>();
                 snapshot = memory.load(request,DefaultMemoryPolicy.WINDOW);
                 var slice = defaults.recall(request,snapshot,includeFacts);
+                trace.recalled(!slice.facts().isEmpty() || !slice.history().isEmpty());
                 basis = slice.basis();
                 index = includeFacts;
                 for (var turn : slice.history()) {
@@ -90,12 +92,12 @@ record HostedAgentExecutionEngine(MemoryData memory, DefaultMemoryPolicy default
 
             public Inference infer(List<AgentMessage> input, List<ToolDescriptor> offered) throws Exception {
                 if (!model.configured()) throw new GlobalErrors.BizException("默认模型未配置");
-                var budget = ModelBudget.fit(mapper,input,offered,inputLimit);
-                long remaining = context.remainingMs();
+                var budget = ModelBudget.fit(mapper,input,offered,limits.maxInputBytes(),tokens);
                 trace.modelStarted();
                 try {
-                    var reply = trace.call("agent.model", () ->
-                            model.complete(budget.messages(), offered, Duration.ofMillis(Math.min(30_000, remaining))));
+                    var reply = trace.call("agent.model", () -> allowPreview
+                            ? model.stream(budget.messages(),offered,preview)
+                            : model.complete(budget.messages(),offered));
                     var result = ModelResult.newBuilder().setContent(Objects.toString(reply.content(), ""))
                             .setUsage(Usage.newBuilder().setInputTokens(reply.inputTokens()).setOutputTokens(reply.outputTokens()));
                     for (var c : reply.toolCalls()) result.addToolCalls(Call.newBuilder().setId(c.id())
@@ -132,20 +134,25 @@ record HostedAgentExecutionEngine(MemoryData memory, DefaultMemoryPolicy default
                 return trace.call("agent.tool", () -> executeTool(call, step));
             }
 
+            public List<String> executeParallel(List<Call> calls, int step) throws Exception {
+                return parallelTools.execute(calls,call -> execute(call,step));
+            }
+
             private String executeTool(Call call, int step) throws Exception {
                 String name = call.getName();
                 if (!Boolean.TRUE.equals(db.queryForObject("""
                         SELECT EXISTS(SELECT 1 FROM t_keel_run
-                        WHERE id=? AND status='RUNNING' AND deadline_at>clock_timestamp())
+                        WHERE id=? AND status='RUNNING')
                         """,Boolean.class,trace.id))) throw new GlobalErrors.BizException("运行已终止");
                 context.remainingMs();
                 progress.accept("tool");
+                long started = System.nanoTime();
                 trace.event("TOOL_STARTED", name);
                 try {
                     String result;
                     if (SandboxProvider.SHELL.name().equals(name)) {
                         String script = mapper.readTree(call.getArgumentsJson()).get("script").asText();
-                        result = isolated(script, context.deadline(), trace);
+                        result = isolated(script, trace);
                     } else if (DefaultMemoryPolicy.PROPOSE_TOOL_NAME.equals(name)) {
                         candidate = defaults.validate(mapper.readValue(call.getArgumentsJson(),MemoryProposal.class),
                                 question);
@@ -154,17 +161,17 @@ record HostedAgentExecutionEngine(MemoryData memory, DefaultMemoryPolicy default
                         var reply = invoke(HookRequest.newBuilder().setExecuteTool(call).build(), step);
                         result = reply.getToolResult();
                     }
-                    trace.event("TOOL_FINISHED", name);
+                    trace.toolFinished(name,started,true);
                     return result;
                 } catch (Exception e) {
-                    trace.event("TOOL_FAILED", name);
+                    trace.toolFinished(name,started,false);
                     throw e;
                 }
             }
         };
 
         var loop = new AgentLoop(services, mapper, hooks.stages(), question, context);
-        var output = loop.run();
+        var output = loop.run(limits.maxAnswerChars());
         context.remainingMs();
         var p = output.proposal();
         var proposal = defaults.validate(p == null ? null : new MemoryProposal(p.getKey(),p.getValue()),
@@ -174,11 +181,11 @@ record HostedAgentExecutionEngine(MemoryData memory, DefaultMemoryPolicy default
                 () -> memory.commit(request,services.snapshot,services.basis,turn,services.index));
     }
 
-    private String isolated(String script, long deadline, Telemetry.Run trace) throws Exception {
+    private String isolated(String script, Telemetry.Run trace) throws Exception {
         trace.event("SANDBOX_REQUESTED");
         SandboxProvider.Lease lease;
         try {
-            lease = sandbox.acquire(deadline);
+            lease = sandbox.acquire();
         } catch (Exception e) {
             trace.event("SANDBOX_UNAVAILABLE");
             throw e;

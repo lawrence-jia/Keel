@@ -21,6 +21,8 @@ export interface Stream {
   traceId?: string
   text: string
   sequence: number
+  preview?: string
+  previewSequence?: number
   status: 'running' | 'cancel' | 'done' | 'offline' | 'error'
   stage?: string
   error?: string
@@ -30,22 +32,32 @@ export function reduce(s: Stream, name: string, p: Payload): Stream {
   const id = p.taskId || p.runId
   if (s.status !== 'running' || (id && s.taskId && s.taskId !== id)) return s
   switch (name) {
+    case 'accepted':
+      return id && !s.stage ? { ...s, taskId: id, stage: 'queued' } : s
     case 'meta':
-      return { ...s, taskId: id, traceId: p.traceId }
+      return { ...s, taskId: id ?? s.taskId, traceId: p.traceId, stage: 'starting' }
     case 'progress':
-      return { ...s, stage: p.stage }
+      return { ...s, stage: p.stage, preview: undefined }
+    case 'preview':
+      if (p.sequence == null || p.sequence <= (s.previewSequence ?? 0) || s.sequence > 0) return s
+      return { ...s, preview: (s.preview ?? '') + (p.delta ?? ''), previewSequence: p.sequence }
     case 'message':
       return p.sequence != null && p.sequence <= s.sequence
         ? s
-        : { ...s, text: s.text + (p.delta || ''), sequence: p.sequence ?? s.sequence + 1 }
+        : {
+            ...s,
+            preview: undefined,
+            text: s.text + (p.delta || ''),
+            sequence: p.sequence ?? s.sequence + 1,
+          }
     case 'cancel':
-      return { ...s, status: 'cancel' }
+      return { ...s, preview: undefined, status: 'cancel' }
     case 'error':
-      return { ...s, status: 'error', error: p.error || '本轮未完成' }
+      return { ...s, preview: undefined, status: 'error', error: p.error || '本轮未完成' }
     case 'finish':
       return p.status === 'SUCCESS'
-        ? { ...s, status: 'done' }
-        : { ...s, status: 'error', error: p.status || '没有收到成功状态' }
+        ? { ...s, preview: undefined, status: 'done' }
+        : { ...s, preview: undefined, status: 'error', error: p.status || '没有收到成功状态' }
     default:
       return s
   }
@@ -81,6 +93,7 @@ export async function stream(
     const offline = !(e instanceof ApiError) || e.status >= 500 || e.status === 409
     state = {
       ...state,
+      preview: undefined,
       status: offline ? 'offline' : 'error',
       error:
         e instanceof ApiError && e.status === 409

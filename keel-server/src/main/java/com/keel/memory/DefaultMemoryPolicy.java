@@ -1,5 +1,6 @@
 package com.keel.memory;
 
+import com.keel.RunLimits;
 import com.keel.api.ToolDescriptor;
 import com.keel.protocol.Episode;
 import com.keel.memory.MemoryStore.*;
@@ -8,9 +9,8 @@ import java.nio.charset.StandardCharsets;
 import java.util.*;
 
 @Component
-public record DefaultMemoryPolicy(MemoryData data) {
+public record DefaultMemoryPolicy(MemoryData data, RunLimits limits) {
     public static final int WINDOW = 6;
-    public static final int HISTORY_BYTES = 10_000;
     public static final String PROPOSE_TOOL_NAME = "propose_memory";
 
     public static final ToolDescriptor PROPOSE_TOOL_DESCRIPTOR = new ToolDescriptor(
@@ -41,7 +41,7 @@ public record DefaultMemoryPolicy(MemoryData data) {
 
     public Selection recall(Request request, Context context, boolean includeFacts) {
         var episodes = includeFacts ? data.search(request,context.snapshot(),3) : List.<Episode>of();
-        return select(context,HISTORY_BYTES,includeFacts,episodes);
+        return select(context,limits.historyBytes(),includeFacts,episodes);
     }
 
     public Selection select(Context context, int maxBytes, boolean includeFacts, List<Episode> episodes) {

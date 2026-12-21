@@ -15,7 +15,7 @@ final class ToolSchema {
     static ToolDescriptor resolve(ObjectMapper mapper, Tool tool, Capabilities caps) throws IOException {
         String name = tool.getName();
         if (name.equals(SandboxProvider.SHELL.name()) || name.equals(DefaultMemoryPolicy.PROPOSE_TOOL_NAME)) {
-            if (!tool.getDescription().isEmpty() || !tool.getSchemaJson().isEmpty()) throw invalid();
+            if (tool.getParallelSafe() || !tool.getDescription().isEmpty() || !tool.getSchemaJson().isEmpty()) throw invalid();
             return name.equals(SandboxProvider.SHELL.name()) ? SandboxProvider.SHELL : DefaultMemoryPolicy.PROPOSE_TOOL_DESCRIPTOR;
         }
         if (!name.matches("[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,63}") || tool.getDescription().isBlank()

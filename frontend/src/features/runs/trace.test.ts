@@ -41,3 +41,10 @@ it('retains intermediate failures even if a later step succeeded', () => {
 it('keeps measured spans inside the scale with partial telemetry', () => {
   expect(interval(event('MODEL_FINISHED', 14, 18), 28)).toEqual({ left: '0%', width: '50%' })
 })
+
+it('treats first output as a timestamp and keeps the longest real stage', () => {
+  const first = event('FIRST_OUTPUT', 160, 160)
+  const wait = event('QUEUE_WAIT', 110, 110)
+  expect(traceSummary([wait, first]).longest).toBe(wait)
+  expect(interval(first, 200)).toEqual({ left: '80%', width: '0%' })
+})

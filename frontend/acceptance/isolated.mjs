@@ -44,7 +44,16 @@ export async function isolated(test) {
     execFileSync('jar', ['xf', jar, 'BOOT-INF/lib', 'BOOT-INF/classes'], { cwd: dir })
     execFileSync(
       'javac',
-      ['-encoding', 'UTF-8', '-proc:none', '-cp', cp, '-d', '.', resolve('acceptance/Department.java')],
+      [
+        '-encoding',
+        'UTF-8',
+        '-proc:none',
+        '-cp',
+        cp,
+        '-d',
+        '.',
+        resolve('acceptance/Department.java'),
+      ],
       { cwd: dir },
     )
     docker('image', 'inspect', 'alpine:3.21', '--format', '{{.Id}}')
@@ -82,11 +91,12 @@ export async function isolated(test) {
       KEEL_MASTER_KEY: randomBytes(32).toString('base64'),
       KEEL_PORT: http,
       KEEL_GRPC_PORT: '0',
+      KEEL_MAX_QUERY_CHARS: '18000',
       KEEL_DB_URL: 'jdbc:postgresql://' + host + ':' + port + '/postgres',
       KEEL_DB_USER: 'postgres',
       KEEL_DB_PASSWORD: 'acceptance',
     }
-    async function boot(agent) {
+    async function boot(agent, modelUrl, stream = true) {
       await stop(server)
       if (agent) {
         mkdirSync(resolve(dir, 'spi/META-INF/services'), { recursive: true })
@@ -98,7 +108,21 @@ export async function isolated(test) {
       server = java(
         'com.keel.KeelApplication',
         [],
-        { ...settings, LOCAL_AGENT: agent },
+        {
+          ...settings,
+          LOCAL_AGENT: agent,
+          ...(modelUrl
+            ? {
+                KEEL_MODEL: 'mock',
+                KEEL_MODEL_URL: modelUrl,
+                KEEL_MODEL_STREAM: String(stream),
+                // Hold one inference open to exercise real queue cancellation.
+                KEEL_POOL_CORE: '1',
+                KEEL_POOL_MAX: '1',
+                KEEL_POOL_QUEUE: '2',
+              }
+            : {}),
+        },
         'spi' + delimiter + cp,
       )
       let logs = ''
@@ -139,7 +163,16 @@ export async function isolated(test) {
     const p = await browser.newPage({ locale: 'zh-CN', viewport: { width: 1400, height: 930 } })
     p.setDefaultTimeout(7000)
     const base = 'http://' + host + ':' + web.httpServer.address().port
-    await test({ p, base, admin, callback, boot, remote, freePort, disconnect: () => stop(provider) })
+    await test({
+      p,
+      base,
+      admin,
+      callback,
+      boot,
+      remote,
+      freePort,
+      disconnect: () => stop(provider),
+    })
   } finally {
     await browser?.close()
     await web?.close()

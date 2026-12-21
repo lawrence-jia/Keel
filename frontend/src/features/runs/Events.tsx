@@ -66,6 +66,7 @@ export function EventDialog({ id, close }: { id: string; close: () => void }) {
 
 function Waterfall({ events }: { events: Trace[] }) {
   const { end, total, elapsed, longest, failures } = traceSummary(events)
+  const first = events.find((e) => e.kind === 'FIRST_OUTPUT')?.duration_ms
   const [onlyErrors, filter] = useState(false)
   const errors = !!failures.length && onlyErrors
   const tone = end?.kind === 'RUN_SUCCESS' ? 'ready' : end && isFailure(end) ? 'offline' : ''
@@ -73,6 +74,11 @@ function Waterfall({ events }: { events: Trace[] }) {
     <>
       <div className="row trace-stats">
         <span className={'badge ' + tone}>{end ? stages[end.kind] : '未收到结束事件'}</span>
+        {first != null && (
+          <span>
+            首字延迟 <b>{first} ms</b>
+          </span>
+        )}
         {total != null && (
           <span>
             总耗时 <b>{total} ms</b>
@@ -138,10 +144,17 @@ function Waterfall({ events }: { events: Trace[] }) {
                 <div>
                   <strong>{stages[e.kind] || e.kind}</strong>
                   {e.step >= 0 && !e.kind.startsWith('RUN_') && <small>第 {e.step + 1} 步</small>}
-                  {details.length > 0 && <small className="event-desc">{details.join(' · ')}</small>}
+                  {details.length > 0 && (
+                    <small className="event-desc">{details.join(' · ')}</small>
+                  )}
                 </div>
                 <span className="track" aria-hidden="true">
-                  {position && <i style={position} className={e.duration_ms ? 'bar' : 'point'} />}
+                  {position && (
+                    <i
+                      style={position}
+                      className={e.duration_ms && e.kind !== 'FIRST_OUTPUT' ? 'bar' : 'point'}
+                    />
+                  )}
                 </span>
                 <span className="ms">{e.duration_ms != null ? e.duration_ms + ' ms' : '—'}</span>
               </summary>
@@ -158,7 +171,9 @@ function Waterfall({ events }: { events: Trace[] }) {
           )
         })}
       </div>
-      <small className="key-hint">圆点表示事件发生的时刻，横条表示实测耗时。展开可查看事件详情。</small>
+      <small className="key-hint">
+        圆点表示事件发生的时刻，横条表示实测耗时。展开可查看事件详情。
+      </small>
     </>
   )
 }

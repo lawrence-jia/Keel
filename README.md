@@ -46,6 +46,18 @@ class FinanceStart implements OnRunStartHook {
 
 `KeelHooks.start(instruction, tools...)` 的返回值只对当前 Run 生效。传空字符串可仅提供工具。通过 `KeelHooks.builtin("sandbox_shell")` 请求隔离脚本，或用 `KeelHooks.tool(name, description, schemaJson)` 描述部门工具并实现同名 `ExecuteToolHook`。只有本轮明确提供的工具能被模型调用。沙箱按实际调用创建，基座保留参数检查、运行上限和容器隔离。
 
+**独立工具并行**
+
+普通 `KeelHooks.tool(...)` 默认串行。只有业务确认同名、不同参数和不同工具的调用都彼此独立，且实现能安全并发执行时，才在 `onRunStart` 中声明并行。
+
+```java
+return KeelHooks.start("核对库存和运费",
+        KeelHooks.parallelTool("stock", "查询库存", stockSchema),
+        KeelHooks.parallelTool("shipping", "查询运费", shippingSchema));
+```
+
+同一模型回复中的调用先全部授权并按顺序执行 `beforeTool`。仅连续且改写前后均声明为独立的部门工具可以并行执行 `executeTool`。普通工具和内置工具会等待前一组完成。结果、`afterTool`、下一步模型输入和历史均保持调用顺序。任一调用失败或用户取消时，基座会尝试中断其余调用，不提交本轮。已发出的远程操作仍可能完成。每个实例使用独立工具线程池，`KEEL_TOOL_PARALLELISM` 默认 8，必须为正数。
+
 **自定义记忆**
 
 只需筛选已有事实时，直接在 `afterRecall` 处理输入即可。需要自定义召回时，通过 [MemoryAccess](keel-client/src/main/java/com/keel/client/MemoryAccess.java) 读取当前 Run 对应的记忆。下面的实现只把已确认的语言偏好交给模型。
@@ -115,11 +127,22 @@ System.out.println(result.getStatus() + " " + result.getTraceId());
 |---|---|
 | `ask(...)` | 成功返回回答，其他终态抛出 `KeelClient.RunException`，用 `result()` 读取详情 |
 | `execute(...)` | 返回 `RunResult`，包含 `runId`、`traceId`、状态、回答、错误码与错误信息 |
-| `query(...)` | 读取事件流。从 `meta` 事件的 `getResult().getRunId()` 获取运行标识，终止事件提供完整结果 |
+| `query(...)` | 读取事件流。新请求从 `accepted` 事件的 `getResult().getRunId()` 取得运行标识，`meta` 补充追踪 ID，终止事件提供完整结果 |
 | `clearHistory(userId, agentId, sessionId)` | 清理当前会话的短期历史。在途时返回 `ALREADY_EXISTS`。保留原始消息、长期事实与已完成请求的重放结果 |
 | `cancel(runId)` | 显式取消本部门的运行。重复取消不改变终态，断开连接不会自动取消 |
 
 [Query 协议](keel-client/src/main/proto/keel.proto) 只含四个业务字段，服务凭证和 `requestId` 通过 RPC 元数据传递。四参数调用自动生成请求 ID。需要重试时，从首次调用起使用 `execute(..., requestId)` 或 `query(..., requestId)`。相同提交复用同一 ID，在途时返回冲突，结束后重放原结果和追踪 ID。鉴权、请求拒绝和网络错误由 gRPC 返回 `StatusRuntimeException`。
+
+### 逐段显示与提交确认
+
+HTTP SSE 和 SDK 的 `query` 共用事件协议。默认网关请求 `stream=true` 和 `stream_options.include_usage=true`。只支持普通 JSON 的网关可设 `KEEL_MODEL_STREAM=false`。如果网关忽略流式参数并直接返回 JSON，Keel 会读取这次响应，不会重新发起推理。
+
+1. 受理事务提交后，`accepted` 立即提供 `runId`（SSE 中也叫 `taskId`），此时已可调用 `cancel(runId)`。工作线程开始执行后，`meta` 提供同一标识和 `traceId`。排队时取消会直接收到 `cancel`，没有执行追踪。拒绝受理时不发送 `accepted`。
+2. `preview` 的 `delta` 是未提交的增量正文，按本次订阅的 `sequence` 去重。收到新的 `progress` 时清除上一步预览。预览不含推理字段和工具参数。存在 `afterLLM`、`finalizeAnswer` 或 `beforeMemoryWrite` 时，等业务处理完成再展示。自有模型 Hook 仍返回完整结果。
+3. 默认网关的文本回答应以 `stop` 结束，工具请求应以 `tool_calls` 结束。流式还须收到 `[DONE]`。无论流式还是普通 JSON，`length`、`content_filter` 等异常结束原因都会使本轮以 `INCOMPLETE_OUTPUT` 失败，残缺回答不会进入后续上下文。兼容省略 `finish_reason` 的旧 JSON 网关，这类网关若静默截断，Keel 无法仅凭正文识别。
+4. 成功提交后，`message` 一次发送完整正文，覆盖预览。以 `finish` 和 `SUCCESS` 确认成功。收到 `error`、`cancel` 或订阅中断时丢弃预览。断开连接不会取消任务。用原请求 ID 重放已结束的运行时从 `meta` 开始，不重复发送 `accepted` 或 `preview`。
+
+接入方应按事件名处理，避免假定首条事件必为 `meta`。只需要最终结果时，`execute` 和 `ask` 的返回约定不变。
 
 ### 可选的记忆读写
 
@@ -131,7 +154,7 @@ var page = client.readMemory(userId, agentId, sessionId, options);
 var updated = client.putFact(userId, agentId, sessionId, page.getRevision(), "语言", "中文");
 ```
 
-- **查询**　`MemoryRead` 默认只取事实。设置 `historyLimit` 可按从新到旧读取至多 20 轮有效历史。将 `page.getNextBefore()` 传给下一页的 `setBefore(...)`，返回 0 表示结束。指定 `query` 和 `topK`（1 至 10）可同时取得其他会话的情景候选，按余弦距离升序返回，每条问答各截取前 300 字符，筛选阈值由调用方决定。
+- **查询**　`MemoryRead` 默认只取事实。业务方通过 `historyLimit` 控制历史轮数，通过 `page.getNextBefore()` 和 `setBefore(...)` 翻页。指定非空 `query` 和正数 `topK` 可取得其他会话的情景候选，筛选阈值由调用方决定。Keel 不替业务方设置轮数、召回数量或查询文本长度上限，仍受 RPC 消息大小和存储字段结构约束。
 - **编辑**　`putFact` 新增或替换一个键，`deleteFact(userId, agentId, sessionId, revision, key)` 删除一个键。两者直接提交已确认事实，跨会话生效。版本冲突时 gRPC 返回 `ABORTED`，重新读取后再决定是否修改。Hook 中需要随问答提交的内容请走提案途径。
 - **消息**　每轮保留原有问答字段，同时提供 `sequence` 和 `messages`。每页历史还受 3 MiB 预算限制，提前翻页时保持工具调用和结果成对。`omitted` 表示内容未保存。
 - **条目**　用 `MemoryRead.items` 指定种类、键、全文关键词或语义查询。通过 `putItem` 和 `deleteItem` 写入，创建时使用版本 0，更新时传入查询返回的条目版本。冲突后重新读取，避免覆盖其他会话的修改。
@@ -148,8 +171,19 @@ var notes = client.readMemory(userId, agentId, sessionId, MemoryRead.newBuilder(
 ```
 
 - `sourceRunId` 可省略。指定时必须是当前会话内仍可见的成功 Run。用 `addDependencies(saved.getVersion())` 声明派生条目依赖，最多包含 64 个版本（含间接依赖）。文档上限为 16 KiB，事实值最多 500 个字符。
-- `ItemQuery` 可按 `kind` 和 `key` 过滤。`text` 使用 PostgreSQL 的 `simple` 全文检索，含汉字时按连续片段匹配。默认每页 10 条，最多 20 条，按版本倒序。下一页传 `setBefore(notes.getNextItemBefore())`，返回 0 表示结束。
-- 将 `setText(...)` 换为 `setSemantic(...)` 可按余弦距离取最近的条目，不支持翻页。业务 Hook 可以对同一份 `MemoryRead` 调用 `MemoryAccess.readMemory(ctx, options)`。哪些结果进入模型由 Hook 决定。
+- `ItemQuery` 可按 `kind` 和 `key` 过滤。`text` 使用 PostgreSQL 的 `simple` 全文检索，含汉字时按连续片段匹配。`limit` 由业务方决定，省略时沿用 SDK 的默认页大小。下一页传 `setBefore(notes.getNextItemBefore())`，返回 0 表示结束。
+- 将 `setText(...)` 换为 `setSemantic(...)` 可按余弦距离取最近的条目。业务 Hook 可以对同一份 `MemoryRead` 调用 `MemoryAccess.readMemory(ctx, options)`。哪些结果进入模型由 Hook 决定。
+
+一次 `readMemory` 的事实、历史、条目和情景共用 4 MiB 的 Protobuf 响应预算。历史最多使用 3 MiB，同时请求情景检索且已启用时，条目会为情景预留 256 KiB。返回数量可能少于请求值，依据游标判断是否还有数据。每种查询独立翻页，已读完的部分可在下次请求中关闭。
+
+| 查询内容 | 本页非零游标 | 下页传入 |
+| --- | --- | --- |
+| 历史 | `page.getNextBefore()` | `MemoryRead.Builder.setBefore` |
+| 普通条目或全文 | `page.getNextItemBefore()` | `ItemQuery.Builder.setBefore` |
+| 语义条目 | `page.getNextSemanticOffset()` | `ItemQuery.Builder.setSemanticOffset` |
+| 情景 | `page.getNextEpisodeOffset()` | `MemoryRead.Builder.setEpisodeOffset` |
+
+向量检索按距离及版本或轮次稳定排序。续查应保持查询条件相同。后台补建或数据更新可能改变排序，需要一致结果时按版本或 Run ID 去重。
 
 ### 接入验证
 
@@ -183,22 +217,49 @@ var notes = client.readMemory(userId, agentId, sessionId, MemoryRead.newBuilder(
 
 [动作契约](keel-runtime/src/main/java/com/keel/runtime/HookContract.java) 中，`CONTINUE` 沿用当前输入，`MODIFY` 替换阶段数据，`SKIP` 提供替代结果或跳过提案。开始、召回、上下文和模型阶段还可返回 `TERMINATE` 与回答，直接进入收尾。需要补充信息时把追问作为正常回答提交，用户回复后在同一会话发起新 Run。
 
-- **模型**　`beforeLLM` 返回 `SKIP + ModelResult` 可跳过当步默认模型，两种输出都经过 `afterLLM`。默认适配器仅在实际调用前按 `KEEL_MAX_INPUT_BYTES`（默认 64,000）裁剪完整历史轮次。单次 Hook 输入、输出各限 4 MiB。
+- **模型**　`beforeLLM` 返回 `SKIP + ModelResult` 可跳过当步默认模型，两种输出都经过 `afterLLM`。默认适配器仅在实际调用前按 `KEEL_MAX_INPUT_BYTES`（默认 262,144 字节）裁剪完整历史轮次。单次 Hook 输入、输出各限 4 MiB。
 - **工具**　在 `onRunStart` 中返回名称、描述与参数结构，实现 [ExecuteToolHook](keel-client/src/main/java/com/keel/client/ExecuteToolHook.java) 的 `name()` 和 `execute(...)`，返回 `SKIP + toolResult`。工具名仅在本轮有效。基座校验工具范围与参数，改写后重新校验，保留调用 ID 和隔离要求。调用 ID 在同一 Run 内必须唯一，UTF-8 编码最多 256 字节。
 - **运行环境**　会话不绑定实例、线程或容器。普通问答由预热线程池承接，仅隔离脚本按需申请沙箱，用后释放。沙箱不可用时禁止降级到宿主机。
 
+### 容量与超时
+
+服务端读取[环境变量](keel-server/src/main/resources/application.properties)，重启进程生效。除明确允许 0 的选项外，各容量必须为正。模型网关另有上下文和输出限制时，以能同时满足双方限制的值为准。
+
+| 环境变量 | 默认值 | 作用范围 |
+| --- | ---: | --- |
+| `KEEL_POOL_CORE` | 16 | 每个实例预热并保留的运行线程数，不能超过最大线程数 |
+| `KEEL_POOL_MAX` | 32 | 每个实例同时执行的 Run 上限，额外线程空闲 60 秒后释放 |
+| `KEEL_POOL_QUEUE` | 32 | 每个实例等待执行的 Run 数量上限 |
+| `KEEL_MAX_QUERY_CHARS` | 16,000 | 一次提问，按 Java 字符串长度计，补充平面字符占两位 |
+| `KEEL_HISTORY_BYTES` | 163,840 | 默认召回的完整历史问答，仍取最近 6 轮 |
+| `KEEL_MAX_INPUT_BYTES` | 262,144 | 默认模型的 messages 和 tools 序列化后的 UTF-8 字节数。先移除完整的旧轮次，当前轮仍超限则拒绝 |
+| `KEEL_CONTEXT_TOKENS` | 0 | 0 仅按字节约束。启用时填模型的上下文总预算，须大于输出预算 |
+| `KEEL_TOKEN_ENCODING` | 留空 | 启用 Token 预算时按模型名匹配 JTokkit 分词器。网关别名可显式指定对应编码，如 `o200k_base` 或 `cl100k_base` |
+| `KEEL_MAX_OUTPUT_TOKENS` | 16,384 | 默认模型每次调用发送的 `max_tokens`，部分模型的推理也消耗此预算 |
+| `KEEL_MAX_ANSWER_CHARS` | 32,000 | 所有路径在提交前校验最终正文，按 Java 字符串长度计 |
+
+例如总预算 32,768、输出预算 8,192 时，输入最多 24,576 Token，同时受字节上限约束。计数包含序列化后的消息、工具定义和调用结果，按完整旧轮次裁剪。网关对话模板可能引入额外开销，配置时应留余量。使用其他分词器或需复现网关模板时，可在 Server 注入线程安全的 [ModelTokenCounter](keel-server/src/main/java/com/keel/ModelTokenCounter.java) Bean。自定义计数优先，启用预算但无匹配分词器时启动失败。
+
+默认模型可选 `KEEL_REASONING_EFFORT`，留空时省略该字段。仅在网关明确支持时设置，例如 `none`。由 `beforeLLM` 提供的模型自行设置输入、输出和调用策略，仍受取消状态、消息大小和最终正文上限约束。
+
+HTTP SSE 和 Java SDK Query 默认不设置运行时限。可用 `new KeelClient(channel, token, Duration.ofSeconds(30))` 设置客户端等待时间。零表示无限等待，负值无效。客户端超时只会结束订阅，需要停止执行时通过 `cancel(runId)` 显式取消。会话创建、记忆读写等独立 RPC 继续使用各自的客户端超时。
+
 ### 执行与回收
 
-同一会话只允许一个在途 Run。[RunContext](keel-runtime/src/main/java/com/keel/runtime/RunContext.java) 统一传递截止时间和取消状态。
+同一会话只允许一个在途 Run。[RunContext](keel-runtime/src/main/java/com/keel/runtime/RunContext.java) 传递取消状态，`remainingMs` 返回 `Long.MAX_VALUE` 表示无整轮时限。
 
-- **入队**时若线程和队列均已满，Keel 返回 `RESOURCE_EXHAUSTED`，撤销本次创建的 Run 和消息记录。容量恢复后可用原 `requestId` 重试。已经执行并结束的请求只返回原结果。
-- **取消**会向工作线程、在途 RPC 和沙箱传播。会话可继续发起新一轮。远端工具有独立的事务，已发出的操作仍可能完成。需要原子性的多步写入由业务方封装为一个工具，并负责幂等或补偿。
+Keel 不规定业务 Agent 的推理步数和运行时长。模型返回最终回答或 Hook 主动结束时 Run 完成，业务方可以在自己的循环策略中决定何时停止。Keel 通过取消状态和工具执行保护处理运行失控。
 
-每个 Run 从 `RUNNING` 进入 `SUCCESS`、`FAILED`、`CANCELLED` 或 `TIMEOUT` 之一。进程异常退出后，任意实例可在截止时间到期时回收遗留 Run。通过 SDK 的 `cancel(runId)` 或兼容的 `POST /api/keel/agent/stop?taskId=...` 取消运行，跨实例取消由执行方定期检查数据库状态。允许丢失未提交的中间结果，不重放中断的循环。
+- **入队**时优先使用空闲线程。线程繁忙时先扩容到上限，再由有界队列等待。线程和队列均已满时返回 HTTP 429 或 gRPC `RESOURCE_EXHAUSTED`，撤销本次创建的 Run 和消息记录。容量恢复后可用原 `requestId` 重试。已经执行并结束的请求只返回原结果。
+- **调优**时按实例数和下游网关的并发额度设置 `KEEL_POOL_MAX`，结合排队耗时、队列深度、拒绝率和端到端 P95 调整预热线程数和队列容量。
+- **取消**会向工作线程、在途 RPC 和沙箱传播。等待执行的任务和工具会释放队列名额，会话可继续发起新一轮。Docker 清理命令每条最多等待 5 秒。远端工具有独立的事务，已发出的操作仍可能完成。需要原子性的多步写入由业务方封装为一个工具，并负责幂等或补偿。
+
+基座不自动回收遗留 Run。业务方可通过 SDK 的 `cancel(runId)` 或 `POST /api/keel/agent/stop?taskId=...` 取消运行。管理员也可在「运行记录 → 任务监控」中按状态和 Agent 排查并手动取消。跨实例取消由执行方定期检查数据库状态。允许丢失未提交的中间结果，不重放中断的循环。
 
 ### 链路监督
 
-- **运行事件**只在 Run 开始与结束、模型、工具、记忆提交和 Hook 失败时异步写入摘要。`beforeLLM` 抛错记录为 `HOOK_FAILED`，不会据此推断模型调用失败。队列满或写入失败时允许丢失事件，不影响会话提交。事件不包含正文、工具参数或凭证。
+- **运行事件**异步记录开始与结束、排队、记忆命中、首次输出、模型、工具、记忆提交和 Hook 失败摘要。`beforeLLM` 抛错记录为 `HOOK_FAILED`，不会据此推断模型调用失败。队列满或写入失败时允许丢失事件，不影响会话提交。事件不包含正文、工具参数或凭证。
+- **指标**　`keel_queue_wait` 记录从提交到执行线程接手的毫秒数，`keel_queue_depth` 记录当前实例队列长度。`keel_first_output` 记录从入队到首次可输出正文的毫秒数，按 `delivery=preview|final` 区分。默认召回选中历史、事实或情景之一即算命中。`keel_memory_hit_ratio` 为本实例启动以来的命中比例，取值 0 到 1。跨实例或按时间窗口统计时，使用 `keel_memory_recalls` 中 `result=hit` 的增量除以全部增量。
 - **OpenTelemetry** 为 Run、推理步骤、默认模型、工具和 Hook 调用创建 Span。远程回调通过 gRPC 元数据传递 W3C Trace Context，SDK 在执行 Hook 期间恢复追踪上下文。业务自有模型的耗时计入 `beforeLLM`。
 - **会话记录**来自已提交的问答。管理端注册概览只返回会话摘要，`GET /api/keel/admin/sessions/{conversationId}/messages` 返回最近 20 轮成功问答。管理端的会话记录不返回工具内容。业务方可通过 SDK 读取短期工具消息，正文受存储开关限制。旧库中的 `t_keel_session_messages` 停止读写，历史数据不会自动删除。
 
@@ -245,7 +306,7 @@ flowchart TD
 
 [默认规则](keel-server/src/main/java/com/keel/memory/DefaultMemoryPolicy.java) 随主循环执行。进入推理前调用 `beforeRecall`，随后读取历史与默认事实，最后调用 `afterRecall`。每步仍可通过 `buildContext` 整理输入。回答定稿后，`beforeMemoryWrite` 可调整提案。已完成请求重放时不重复调用 Hook。
 
-- 最近 6 个成功轮次中过滤失效依赖，在 10,000 字节预算内优先选择较新的完整问答，再按时间顺序排列。跳过默认事实时仍会检查历史依赖。
+- 最近 6 个成功轮次中过滤失效依赖，在 `KEEL_HISTORY_BYTES` 预算内优先选择较新的完整问答，再按时间顺序排列。跳过默认事实时仍会检查历史依赖。
 - 默认带入全部已确认事实，序列化上限 6,000 字节。开启情景检索后，最多补充 3 条余弦距离小于 0.35 的其他会话经历，使用 `episode:<runId>` 作为键，保留同名事实。
 - 默认不生成记忆提案。业务可在本轮提供 `propose_memory` 工具，或通过 `beforeMemoryWrite` 直接提出候选。键和值必须逐字出现在当前问题中。提案只随成功问答保存，管理员确认后才写入长期事实。部门主动编辑事实使用下文的独立 SDK 方法。
 

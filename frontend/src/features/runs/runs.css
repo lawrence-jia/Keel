@@ -386,3 +386,76 @@ dialog.wide > .dialog-head {
     width: 100%;
   }
 }
+
+.task-controls small {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+}
+.task-row {
+  display: grid;
+  grid-template-columns: 84px minmax(170px, 1fr) minmax(140px, .6fr) auto;
+  align-items: center;
+  gap: 16px;
+  padding: 16px 22px;
+  border-bottom: 1px solid var(--line);
+}
+.task-row .inflight {
+  color: var(--blue);
+  background: var(--tint);
+}
+.task-agent .id {
+  display: flex;
+  width: fit-content;
+}
+.task-agent p {
+  color: var(--red);
+  font-size: 13px;
+}
+.task-clock {
+  display: grid;
+  font-variant-numeric: tabular-nums;
+}
+.task-actions button {
+  padding: 6px 10px;
+  font-size: 13px;
+}
+.task-notice {
+  margin: 12px 22px;
+  color: var(--green);
+}
+@media (max-width: 980px) {
+  .task-row {
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: start;
+    padding: 16px 14px;
+    gap: 8px 12px;
+  }
+  .task-clock,
+  .task-actions {
+    grid-column: 2;
+  }
+  .task-clock {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0 10px;
+  }
+  .task-controls small {
+    margin-left: 0;
+  }
+}
+@media (max-width: 720px) {
+  .records .controls.task-controls {
+    grid-template-columns: minmax(116px, .75fr) minmax(0, 1fr);
+    gap: 10px;
+  }
+  .task-controls small {
+    grid-column: 1 / -1;
+  }
+}
+@media (max-width: 530px) {
+  .task-actions {
+    grid-column: 1 / -1;
+    justify-content: flex-end;
+  }
+}

@@ -22,6 +22,7 @@ message ExecutionContext {
   string session_id = 5;
   string user_id = 6;
   int32 step = 7;
+  // Long.MAX_VALUE means Keel does not impose a run deadline.
   int64 remaining_ms = 8;
   string department_id = 10;
   string request_id = 11;
@@ -29,7 +30,13 @@ message ExecutionContext {
 message Question { string query = 1; }
 message Facts { map<string,string> values = 1; }
 message Call { string id = 1; string name = 2; string arguments_json = 3; }
-message Tool { string name = 1; string description = 2; string schema_json = 3; }
+message Tool {
+  string name = 1;
+  string description = 2;
+  string schema_json = 3;
+  // Opt in per run. Calls of this tool, including repeated calls, must be independent.
+  bool parallel_safe = 4;
+}
 message Observation { Call call = 1; string content = 2; }
 message ChatMessage {
   enum Role { UNKNOWN = 0; SYSTEM = 1; USER = 2; ASSISTANT = 3; TOOL = 4; }

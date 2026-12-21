@@ -62,28 +62,42 @@ public class MemoryData {
 
     public MemoryPage read(Request request, MemoryRead options) {
         int limit = options.getHistoryLimit(), topK = options.getTopK();
-        if (limit < 0 || limit > 20 || options.getBefore() < 0 || topK < 0 || topK > 10
-                || request.query().length() > 4000 || (topK > 0 && request.query().isBlank()))
+        if (limit < 0 || options.getBefore() < 0 || topK < 0 || options.getEpisodeOffset() < 0
+                || (topK > 0 && request.query().isBlank()) || (topK == 0 && options.getEpisodeOffset() != 0))
             throw new IllegalArgumentException("记忆查询参数无效");
         var result = MemoryPage.newBuilder();
         var query = options.getItems();
+        int reserve = topK > 0 && episodes.isPresent() ? 256 * 1024 : 0;
         if (options.hasItems()) index.validate(query);
         var snapshot = reads.execute(status -> {
             var current = items.snapshot(request.scope());
             result.setRevision(current.revision()).putAllFacts(current.values().facts());
             if (limit > 0) store.history(request,current,limit,options.getBefore(),result);
-            if (options.hasItems() && !query.hasSemantic()) index.lookup(request.scope(),query,result);
+            if (options.hasItems() && !query.hasSemantic())
+                index.lookup(request.scope(),query,result,PageSlice.remaining(result)-reserve);
             return current;
         });
         if (!request.runId().isEmpty()) store.pin(request,snapshot.revision());
-        if (query.hasSemantic()) itemVectors.ifPresent(v -> result.addAllItems(attempt("semantic recall",
-                () -> v.nearest(request.scope(),snapshot.revision(),query),List.of())));
-        return result.addAllEpisodes(search(request,snapshot,topK)).build();
+        if (query.hasSemantic()) itemVectors.ifPresent(v -> {
+            var slice = attempt("semantic recall", () -> v.nearest(request.scope(),snapshot.revision(),query,
+                    PageSlice.remaining(result)-reserve), null);
+            if (slice == null) return;
+            result.addAllItems(slice.rows());
+            if (slice.more()) result.setNextSemanticOffset(query.getSemanticOffset()+slice.rows().size());
+        });
+        if (topK > 0) episodes.ifPresent(v -> {
+            var slice = attempt("episode recall", () -> v.find(request,snapshot,topK,
+                    options.getEpisodeOffset(),PageSlice.remaining(result)),null);
+            if (slice == null) return;
+            result.addAllEpisodes(slice.rows());
+            if (slice.more()) result.setNextEpisodeOffset(options.getEpisodeOffset()+slice.rows().size());
+        });
+        return result.build();
     }
 
     List<Episode> search(Request request, Snapshot snapshot, int limit) {
         if (limit == 0 || episodes.isEmpty()) return List.of();
-        return attempt("episode recall", () -> episodes.get().find(request,snapshot,limit), List.of());
+        return attempt("episode recall", () -> episodes.get().find(request,snapshot,limit,0,PageSlice.HISTORY).rows(), List.of());
     }
 
     record TurnWritten(Request request, Context context, History turn, boolean embed) {}

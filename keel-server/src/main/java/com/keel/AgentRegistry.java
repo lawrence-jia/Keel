@@ -26,12 +26,15 @@ public class AgentRegistry {
     public record RegistryView(
             List<AgentRecord> agents,
             List<SessionTraceView> recentSessions,
-            List<AuditLogView> auditLogs
+            List<AuditLogView> auditLogs,
+            int maxQueryChars
     ) {}
 
     private final JdbcTemplate jdbc;
-    public AgentRegistry(JdbcTemplate jdbc) {
+    private final RunLimits limits;
+    public AgentRegistry(JdbcTemplate jdbc, RunLimits limits) {
         this.jdbc = jdbc;
+        this.limits = limits;
     }
 
     @Transactional
@@ -82,7 +85,7 @@ public class AgentRegistry {
                 rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4), rs.getString(5),
                 rs.getString(6), rs.getTimestamp(7) == null ? null : rs.getTimestamp(7).toInstant().toString()
         ));
-        return new RegistryView(loadAgents(null),traces(null),logs);
+        return new RegistryView(loadAgents(null),traces(null),logs,limits.maxQueryChars());
     }
 
     public SessionTraceView getSessionTrace(String conversationId) {

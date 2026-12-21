@@ -15,6 +15,10 @@ export interface Trace {
 
 export const stages: Record<string, string> = {
   RUN_STARTED: '开始运行',
+  QUEUE_WAIT: '排队等待',
+  FIRST_OUTPUT: '首次输出',
+  MEMORY_HIT: '召回记忆',
+  MEMORY_MISS: '未召回记忆',
   MODEL_STARTED: '请求模型',
   MODEL_FINISHED: '模型返回',
   MODEL_FAILED: '模型失败',
@@ -41,18 +45,20 @@ export function isFailure(e: Trace) {
 export function traceSummary(events: Trace[]) {
   const end = events.find(terminal)
   const longest = events.reduce<Trace | undefined>(
-    (max, e) => ((e.duration_ms ?? 0) > (max?.duration_ms ?? 0) ? e : max),
+    (max, e) =>
+      e.kind !== 'FIRST_OUTPUT' && (e.duration_ms ?? 0) > (max?.duration_ms ?? 0) ? e : max,
     undefined,
   )
   const elapsed = Math.max(0, ...events.map((e) => e.elapsed_ms))
-  // The scheduled timeout/cancel writer may record a terminal event with no clock.
+  // Cross-instance cancellation may record a terminal event with no local clock.
   const total = end && end.elapsed_ms > 0 && end.elapsed_ms === elapsed ? elapsed : undefined
   return { end, elapsed, total, longest, failures: events.filter(isFailure) }
 }
 
 export function interval(e: Trace, elapsed: number) {
   if (!elapsed || (terminal(e) && !e.elapsed_ms)) return
-  const duration = Math.max(0, Math.min(e.duration_ms ?? 0, e.elapsed_ms))
+  const duration =
+    e.kind === 'FIRST_OUTPUT' ? 0 : Math.max(0, Math.min(e.duration_ms ?? 0, e.elapsed_ms))
   return {
     left: ((e.elapsed_ms - duration) * 100) / elapsed + '%',
     width: (duration * 100) / elapsed + '%',

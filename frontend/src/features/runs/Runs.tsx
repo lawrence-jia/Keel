@@ -1,10 +1,18 @@
 import { useState } from 'react'
 import { Link, useLocation } from 'react-router-dom'
-import { Search, MessagesSquare, Database, Wrench, ChartNoAxesGantt, ChevronDown } from 'lucide-react'
+import {
+  Search,
+  MessagesSquare,
+  Database,
+  Wrench,
+  ChartNoAxesGantt,
+  ChevronDown,
+} from 'lucide-react'
 import { type Registry, type Overview, type Run } from '../../api/types'
 import { date, enc, useData } from '../../api/http'
 import { Title, Id, State, Empty, Emblem } from '../../ui/Common'
 import { EventDialog } from './Events'
+import Tasks from './Tasks'
 import { Exchange, SessionDialog, HistorySearch } from './Session'
 
 function RunDetails({ r, revision, open }: { r: Run; revision?: number; open: () => void }) {
@@ -57,14 +65,17 @@ function RunDetails({ r, revision, open }: { r: Run; revision?: number; open: ()
 export default function Runs({ data }: { data: Registry }) {
   const { state } = useLocation()
   const [scope, choose] = useState<string>(state?.scope || '')
-  const [tab, select] = useState<'runs' | 'sessions' | 'search'>('runs')
+  const [tab, select] = useState<'runs' | 'tasks' | 'sessions' | 'search'>('runs')
   const [session, open] = useState(''),
     [task, edit] = useState(''),
     [event, setEvent] = useState('')
   const [keyword, search] = useState(''),
     [tools, toggle] = useState(false)
   const [expanded, expand] = useState<number>()
-  const q = useData<Overview>('/admin/overview?limit=50' + (scope ? '&scope=' + enc(scope) : ''))
+  const q = useData<Overview>(
+    '/admin/overview?limit=50' + (scope ? '&scope=' + enc(scope) : ''),
+    tab === 'runs' || tab === 'sessions',
+  )
   const options = new Map(q.data?.scopes.map((s) => [s.scope, s.label]))
   for (const s of data.recentSessions) options.set(s.scope, s.scopeLabel)
   const match = (...fields: string[]) =>
@@ -87,12 +98,15 @@ export default function Runs({ data }: { data: Registry }) {
   }
   return (
     <>
-      <Title title="运行记录" note="浏览最近的成功问答。在会话中查看每轮运行事件，或按任务 ID 查询。" />
+      <Title title="运行记录" note="查看问答与会话，跟踪在途任务，或按任务 ID 排查异常。" />
       <section className="panel records">
         <div className="table-tools">
           <div className="tabs">
             <button aria-pressed={turns} onClick={() => select('runs')}>
               最近问答
+            </button>
+            <button aria-pressed={tab === 'tasks'} onClick={() => select('tasks')}>
+              任务监控
             </button>
             <button aria-pressed={tab === 'sessions'} onClick={() => select('sessions')}>
               最近会话
@@ -124,7 +138,9 @@ export default function Runs({ data }: { data: Registry }) {
             </button>
           </form>
         </div>
-        {lookup ? (
+        {tab === 'tasks' ? (
+          <Tasks agents={data.agents} open={setEvent} />
+        ) : lookup ? (
           <HistorySearch agents={data.agents} />
         ) : (
           <>
@@ -150,7 +166,11 @@ export default function Runs({ data }: { data: Registry }) {
               </div>
               {turns && (
                 <label className="check">
-                  <input type="checkbox" checked={tools} onChange={(e) => toggle(e.target.checked)} />
+                  <input
+                    type="checkbox"
+                    checked={tools}
+                    onChange={(e) => toggle(e.target.checked)}
+                  />
                   仅含工具调用
                 </label>
               )}

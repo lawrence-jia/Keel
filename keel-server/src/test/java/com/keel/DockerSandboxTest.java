@@ -13,27 +13,24 @@ class DockerSandboxTest {
     private final SandboxProvider sandbox = new DockerSandbox();
 
     @Test void isolatedAndDisposable() throws Exception {
-        try (var lease = sandbox.acquire(System.currentTimeMillis() + 10000)) {
+        try (var lease = sandbox.acquire()) {
             assertEquals("65534\n", lease.run("touch /tmp/marker; id -u"));
         }
-        try (var lease = sandbox.acquire(System.currentTimeMillis() + 10000)) {
+        try (var lease = sandbox.acquire()) {
             assertEquals("fresh", lease.run("test ! -f /tmp/marker && printf fresh"));
         }
     }
 
-    @Test void nonzeroExitAndDeadlineFailClosed() throws Exception {
-        try (var lease = sandbox.acquire(System.currentTimeMillis() + 10000)) {
+    @Test void nonzeroExitFailsClosed() throws Exception {
+        try (var lease = sandbox.acquire()) {
             assertThrows(IOException.class, () -> lease.run("exit 9"));
-        }
-        try (var lease = sandbox.acquire(System.currentTimeMillis() + 2000)) {
-            assertThrows(TimeoutException.class, () -> lease.run("sleep 20"));
         }
     }
 
     @Test void cancellationClosesLiveContainer() throws Exception {
         var started = new CountDownLatch(1);
         var result = new FutureTask<Void>(() -> {
-            try (var lease = sandbox.acquire(System.currentTimeMillis() + 10000)) {
+            try (var lease = sandbox.acquire()) {
                 started.countDown();
                 lease.run("sleep 20");
             }

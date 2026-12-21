@@ -10,6 +10,8 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.stereotype.Component;
 
 import java.io.IOException;
@@ -25,12 +27,13 @@ final class VectorIndex {
     final boolean episodes;
     final boolean items;
     private final JdbcTemplate db;
+    private final TransactionTemplate reads;
     private final ObjectMapper json;
     private final URI url;
     private final String model;
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofMillis(300)).build();
 
-    VectorIndex(JdbcTemplate db, ObjectMapper json, @Value("${keel.memory.embedding-url}") URI url,
+    VectorIndex(JdbcTemplate db, PlatformTransactionManager tx, ObjectMapper json, @Value("${keel.memory.embedding-url}") URI url,
                 @Value("${keel.memory.embedding-model}") String model,
                 @Value("${keel.memory.episodes}") boolean episodes,
                 @Value("${keel.memory.item-vectors}") boolean items) {
@@ -39,6 +42,8 @@ final class VectorIndex {
         if (url == null || url.getHost() == null || !Set.of("http","https").contains(url.getScheme()) || model.isBlank())
             throw new IllegalArgumentException("请配置内部向量服务地址与模型");
         this.db = db;
+        this.reads = new TransactionTemplate(tx);
+        this.reads.setReadOnly(true);
         this.json = json;
         this.url = url;
         this.model = model;
@@ -56,7 +61,7 @@ final class VectorIndex {
         return vector.toString();
     }
 
-    List<MemoryItem> nearest(String scope, long revision, ItemQuery query) throws IOException, InterruptedException {
+    PageSlice<MemoryItem> nearest(String scope, long revision, ItemQuery query, int bytes) throws IOException, InterruptedException {
         var args = new ArrayList<Object>(List.of(scope,revision,model));
         String sql = IndexStore.COLUMNS + """
                 JOIN t_keel_item_embedding v ON v.scope=i.scope AND v.version=i.version
@@ -64,8 +69,11 @@ final class VectorIndex {
                 WHERE i.scope=? AND m.head=? AND v.model=?
                 """ + IndexStore.filters(query,args);
         args.add(embed(query.getSemantic()));
-        args.add(IndexStore.limit(query));
-        return db.query(sql + " ORDER BY v.embedding <=> ?::vector,i.version DESC LIMIT ?",IndexStore.ITEM,args.toArray());
+        int limit = IndexStore.limit(query);
+        args.add((long)limit+1);
+        args.add(query.getSemanticOffset());
+        return reads.execute(st -> PageSlice.read(db,MemoryPage.ITEMS_FIELD_NUMBER,bytes,limit,
+                sql + " ORDER BY v.embedding <=> ?::vector,i.version DESC LIMIT ? OFFSET ?",IndexStore.ITEM,args.toArray()));
     }
 
     void indexTurn(String id) throws IOException, InterruptedException {
@@ -102,7 +110,7 @@ final class VectorIndex {
                 """,model,vector,scope,version);
     }
 
-    // One bounded keyset scan per tick. Never occupy the Run timeout scheduler or hold
+    // One bounded keyset scan per tick. Never occupy the cancellation scheduler or hold
     // database connections while waiting on the embedding service. Retry on the next pass.
     private static final Logger log = LoggerFactory.getLogger(VectorIndex.class);
     private static final int BATCH = 128;
@@ -169,18 +177,18 @@ final class VectorIndex {
         if (rows.size() < BATCH) generation = 0;
     }
 
-    List<Episode> find(Request request, Snapshot snapshot, int limit) throws IOException, InterruptedException {
+    PageSlice<Episode> find(Request request, Snapshot snapshot, int limit, long offset, int bytes) throws IOException, InterruptedException {
         var vector = embed(request.query());
-        return db.query("""
+        return reads.execute(st -> PageSlice.read(db,MemoryPage.EPISODES_FIELD_NUMBER,bytes,limit,"""
                 SELECT v.run_id,left(q.content,300),left(a.content,300),e.embedding <=> ?::vector AS distance
                 FROM v_keel_live_episode v JOIN t_keel_episode e USING(run_id,generation)
                 JOIN t_keel_message q ON q.id=v.user_message_id
                 JOIN t_keel_message a ON a.id=v.assistant_message_id
                 LEFT JOIN t_keel_memory m ON m.scope=v.scope
                 WHERE v.scope=? AND v.conversation_id<>? AND coalesce(m.head,0)=? AND e.model=?
-                ORDER BY distance,v.generation DESC LIMIT ?
+                ORDER BY distance,v.generation DESC LIMIT ? OFFSET ?
                 """, (rs,i) -> Episode.newBuilder().setTurn(MemoryTurn.newBuilder().setRunId(rs.getString(1))
                         .setQuestion(rs.getString(2)).setAnswer(rs.getString(3))).setDistance(rs.getDouble(4)).build(),
-                vector,request.scope(),request.session(),snapshot.revision(),model,limit);
+                vector,request.scope(),request.session(),snapshot.revision(),model,(long)limit+1,offset));
     }
 }

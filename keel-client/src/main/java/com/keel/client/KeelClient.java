@@ -4,6 +4,7 @@ import com.keel.hook.ExecutionContext;
 import com.keel.protocol.*;
 import io.grpc.*;
 import io.grpc.stub.MetadataUtils;
+import java.time.Duration;
 import java.util.Iterator;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
@@ -11,15 +12,23 @@ import java.util.concurrent.TimeUnit;
 /** Reuse one channel. The caller owns channels supplied via the public constructor. */
 public final class KeelClient implements AutoCloseable, MemoryAccess {
     private final KeelGrpc.KeelBlockingStub stub;
+    private static final Duration DEFAULT_QUERY_TIMEOUT = Duration.ZERO;
     private final ManagedChannel owned;
+    private final long queryTimeoutNanos;
 
-    public KeelClient(Channel channel, String token) { this(channel, token, false); }
+    public KeelClient(Channel channel, String token) { this(channel, token, DEFAULT_QUERY_TIMEOUT); }
 
-    public static KeelClient local(int port, String token) {
-        return new KeelClient(ManagedChannelBuilder.forAddress("127.0.0.1", port).usePlaintext().build(), token, true);
+    public KeelClient(Channel channel, String token, Duration queryTimeout) {
+        this(channel, token, queryTimeout, false);
     }
 
-    private KeelClient(Channel channel, String token, boolean owned) {
+    public static KeelClient local(int port, String token) {
+        return new KeelClient(ManagedChannelBuilder.forAddress("127.0.0.1", port).usePlaintext().build(), token, DEFAULT_QUERY_TIMEOUT, true);
+    }
+
+    private KeelClient(Channel channel, String token, Duration queryTimeout, boolean owned) {
+        if (queryTimeout.isNegative()) throw new IllegalArgumentException("Query timeout cannot be negative");
+        this.queryTimeoutNanos = TimeUnit.NANOSECONDS.convert(queryTimeout);
         this.owned = owned ? (ManagedChannel) channel : null;
         this.stub = KeelGrpc.newBlockingStub(channel).withInterceptors(header("authorization","Bearer " + token));
     }
@@ -108,16 +117,20 @@ public final class KeelClient implements AutoCloseable, MemoryAccess {
         unary().cancel(CancelRequest.newBuilder().setRunId(runId).build());
     }
 
+    /** On a new Run, use the accepted event's result.run_id to cancel even before meta arrives. */
     public Iterator<QueryEvent> query(String userId, String agentId, String sessionId, String query) {
         return query(userId, agentId, sessionId, query, UUID.randomUUID().toString());
     }
 
-    /** Pass the same request ID only when retrying the same logical submission. */
+    /**
+     * Pass the same request ID only when retrying the same logical submission.
+     * New Runs begin with accepted (cancellable run_id). Completed replays begin with meta.
+     */
     public Iterator<QueryEvent> query(String userId, String agentId, String sessionId, String query, String requestId) {
         var call = requestId == null ? stub : stub.withInterceptors(header("x-request-id",requestId));
-        return call.withDeadlineAfter(55, TimeUnit.SECONDS)
-                .query(QueryRequest.newBuilder().setUserId(userId).setAgentId(agentId)
-                        .setSessionId(sessionId).setQuery(query).build());
+        if (queryTimeoutNanos > 0) call = call.withDeadlineAfter(queryTimeoutNanos, TimeUnit.NANOSECONDS);
+        return call.query(QueryRequest.newBuilder().setUserId(userId).setAgentId(agentId)
+                .setSessionId(sessionId).setQuery(query).build());
     }
 
     public String createSession(String userId, String agentId) {

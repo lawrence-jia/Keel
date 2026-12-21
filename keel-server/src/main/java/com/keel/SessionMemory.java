@@ -28,6 +28,7 @@ record SessionMemory(JdbcTemplate db, TransactionTemplate tx, AgentRegistry regi
     MemoryPage read(Caller caller, ReadMemoryRequest request) {
         var target = request.getTarget();
         String agent = registry.requireAgent(target.getAgentId(),caller).agentId();
+        requireRunTarget(request.getRunId(),target.getUserId(),agent,target.getSessionId());
         requireSession(target.getSessionId(),target.getUserId(),agent,false);
         var options = request.getOptions();
         return data.read(new MemoryStore.Request(computeScope(target.getUserId(),agent),
@@ -73,6 +74,17 @@ record SessionMemory(JdbcTemplate db, TransactionTemplate tx, AgentRegistry regi
         String sql = "SELECT 1 FROM t_keel_session WHERE conversation_id=? AND user_id=? AND agent_id=?";
         if (db.queryForList(sql + (lock ? " FOR UPDATE" : ""),session,user,agent).isEmpty())
             throw new BizException(HttpStatus.NOT_FOUND,"A000404","对话不存在");
+    }
+
+    private void requireRunTarget(String runId, String user, String agent, String session) {
+        if (runId.isEmpty()) return; // Standalone SDK read, outside a Hook.
+        // accepted returns the ID before execution. Only a started Run can pin a snapshot.
+        if (db.queryForList("""
+                SELECT 1 FROM t_keel_run
+                WHERE id=? AND user_id=? AND agent_id=? AND conversation_id=?
+                  AND status='RUNNING' AND trace_id IS NOT NULL
+                """,runId,user,agent,session).isEmpty())
+            throw new GlobalErrors.ForbiddenException();
     }
 
     void requireIdle(String session) {
