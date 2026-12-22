@@ -1,0 +1,254 @@
+<!doctype html>
+<html lang="zh-Hans"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Keel · 架构图谱</title>
+<style>
+:root{color-scheme:light;--k:#19252b;--muted:#586873;--line:#d6dfe1;--mint:#356451;--blue:#2d536d;--gold:#845c27;--pad:22px}
+*{box-sizing:border-box}html,body{margin:0;color:var(--k);font:15px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;background:white}
+nav{overflow-y:hidden}body{height:100vh;height:100dvh;display:flex;flex-direction:column;overflow:hidden}
+a,button{font:inherit;cursor:pointer;text-decoration:none;color:inherit;background:none;border:0;border-radius:5px;display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:0}
+a:focus-visible,button:focus-visible,summary:focus-visible,[tabindex]:focus-visible{outline:3px solid #6187a8;outline-offset:2px}button:disabled{opacity:.38;cursor:default}
+header,.row,.bar,nav,.brand,.tools,.badge,.navline,.links{display:flex;align-items:center}header{flex:none;border-bottom:1px solid #c7d1d5;padding:0 24px;height:68px;gap:32px}
+.brand{gap:10px;white-space:nowrap;font-weight:560}.brand b{font-size:23px;letter-spacing:-.5px}.brand span{font-size:16px;border-left:1px solid var(--line);line-height:1.25;padding-left:10px}
+.brand svg{width:32px;height:32px}nav{height:100%;gap:18px;overflow:auto;scrollbar-width:none}nav a{white-space:nowrap;height:100%;padding:0 7px;border-radius:0;font-size:14px;position:relative;color:var(--muted);font-weight:520}
+nav a.on,nav a:hover{color:var(--blue);background:#f3f7fa}nav a.on:after{content:"";position:absolute;bottom:0;left:3px;right:3px;border-bottom:3px solid var(--blue);transform:rotate(-1.2deg)}
+.action{background:#213c4e;color:white;padding:9px 15px;white-space:nowrap;font-weight:550;font-size:14px}.action:hover{background:#305b73}#start{margin-left:auto}
+main{display:grid;grid-template-columns:clamp(286px,22vw,346px) minmax(0,1fr);min-height:0;flex:1}
+aside{border-right:1px solid var(--line);display:flex;flex-direction:column;min-height:0;overflow:auto;padding:25px 21px 14px;scrollbar-width:thin}
+aside h1{margin:8px 0 10px;font-size:22px;line-height:1.45;letter-spacing:-.3px}p{margin:10px 0 14px;color:#40505a;line-height:1.85;font-size:14px}p.quote{border-left:3px solid #ae8c52;background:#fffbf1;padding:10px 12px;color:#594a2b;font-weight:500}aside h2{font-size:14px;margin:22px 0 10px}
+.small,.badge,.sources summary,footer,.crumb{font-size:12px;color:var(--muted);font-weight:520}.badge{gap:9px;text-transform:uppercase;letter-spacing:.45px}.badge::before{content:"";width:22px;height:3px;background:#b58d51;transform:rotate(-3deg)}
+aside footer{padding:24px 0 2px;margin-top:auto;display:flex;align-items:center;justify-content:space-between;gap:8px}aside footer a:hover,.back:hover{text-decoration:underline}
+.index{display:grid;gap:4px;margin:12px 0}.index a,.index button,.back{width:100%;text-align:left;justify-content:flex-start;padding:8px 6px;gap:10px;min-height:41px;color:#33434e;line-height:1.45;font-size:14px;font-weight:510}
+.index a:hover,.index button:hover,.back:hover,.tools button:hover{background:#f0f5f7;color:var(--blue)}.index b,.num{display:inline-flex;align-items:center;justify-content:center;border:1px solid currentColor;padding:3px;border-radius:6px;font:600 13px/1.22 "SF Mono",monospace;min-width:31px;height:27px;color:var(--blue);background:#f7fbfe}.index [data-g="2"] b,.num[data-g="2"]{color:var(--gold);background:#fffbf1}.index [data-g="3"] b,.num[data-g="3"]{color:var(--mint);background:#f3faf6}.index .chev{margin-left:auto;color:#83919a;font-size:17px}
+hr{height:1px;background:var(--line);border:0;margin:20px 0}
+.back{font-size:13px;color:var(--blue);padding:7px 1px;min-height:35px}
+.label{font-size:13px;font-weight:600;color:var(--blue)}
+.navline{align-items:stretch;gap:9px;margin:17px 0 14px}.navline a,.navline button{flex:1;padding:9px 4px;font-weight:560;font-size:14px;border:1px solid #b4c5ce}.navline .action{border-color:#213c4e}.progress{margin:16px 0 20px;display:flex;gap:5px}.progress a{border-radius:2px;border:1px solid #bac7cf;flex:1;background:#eef2f4;color:#435564;font-size:13px;height:31px}.progress a.past{background:#e5f1ea;color:var(--mint);border-color:#b1cab9}.progress a.here{background:var(--blue);color:white;border-color:var(--blue)}
+.sources{padding-top:13px;border-top:1px solid var(--line);margin:13px 0}.sources summary{cursor:pointer;font-size:13px}.sources a{display:flex;justify-content:flex-start;word-break:break-all;font:12px/1.5 "SF Mono",Menlo,monospace;color:var(--blue);margin-top:10px}.sources a:hover{text-decoration:underline}
+.sources a span{color:#678395}.sources .small{font-weight:400;margin-top:9px}
+#desk{display:flex;min-width:0;min-height:0;flex-direction:column}.bar{flex:none;padding:0 22px;height:52px;justify-content:space-between;gap:10px;border-bottom:1px solid var(--line);background:#fcfdfd}
+.crumb{color:#32434c;display:flex;align-items:center;gap:10px;overflow:hidden;font-size:14px;white-space:nowrap}
+.crumb span{overflow:hidden;text-overflow:ellipsis}.crumb a{color:var(--blue)}.crumb a:hover{text-decoration:underline}
+.tools{gap:3px;flex:none}.tools button{color:#394f5c;min-width:29px;height:30px;padding:0 7px;white-space:nowrap;font-weight:550;font-size:13px}
+.tools button[data-zoom]{font-size:21px;font-weight:400}.tools .active{background:#e6eff3;color:#183f5a}
+#ratio{font-variant-numeric:tabular-nums;min-width:45px;text-align:center;font-size:13px}.sep{height:20px;border-left:1px solid var(--line);margin:0 6px}
+#viewport{flex:1;overflow:auto;overscroll-behavior:contain;min-height:0;position:relative;background:#edf1f1;background-image:radial-gradient(#cdd7d8 0.7px,transparent 0.75px);background-size:16px 16px;scrollbar-width:thin}
+#canvas{width:max-content;min-width:100%;min-height:100%;display:flex;align-items:center;justify-content:center;padding:var(--pad)}
+#paper{position:relative;flex:none;background:#fff;box-shadow:0 1px 5px #19252b19;outline:1px solid #ced8d8}
+#paper>svg,#paper>img{display:block;width:100%;height:auto}
+#paper g.pick{cursor:zoom-in;outline:none}#paper g.pick:hover>.tile,#paper g.pick:focus-visible>.tile{stroke:#42688b;stroke-width:2.8;fill:#356492;fill-opacity:.043}
+#paper g.cover{cursor:pointer}
+#paper g.cover:hover rect{stroke:#517e9e;stroke-width:4}
+.keys{font-size:12px;line-height:1.8;color:var(--muted)}.keys kbd{font:12px/1.3 inherit;border:1px solid var(--line);border-radius:3px;padding:1px 4px}
+.checks button{background:#f6f8f9;min-height:52px;padding:9px}.checks button[aria-pressed="true"]{background:#f1f7f3}.checks button[aria-pressed="true"] .chev{color:var(--mint);font-weight:600}.checks button[aria-pressed="false"] b{opacity:.65}.checks button .chev{font-size:15px}.assemble{width:100%;padding:11px 7px;margin:5px 0}
+#mobile{display:none}
+@media(max-width:1150px){header{gap:16px;padding:0 16px}nav{gap:9px}nav a{padding:0 5px}aside{padding:20px 16px}main{grid-template-columns:266px minmax(0,1fr)}.brand span{display:none}.bar{padding:0 15px}.crumb{font-size:13px}:root{--pad:16px}}
+@media(max-width:870px){:root{--pad:11px}header{height:auto;display:grid;grid-template-columns:1fr auto;grid-template-rows:54px 43px;gap:0 10px;padding:0 13px}.brand{justify-content:flex-start;gap:7px}.brand span{display:inline-flex;font-size:14px}.brand b{font-size:21px}.brand svg{width:27px;height:27px}#start{font-size:13px;padding:7px 10px}nav{grid-column:1/-1;grid-row:2;gap:10px}nav a{font-size:13px;padding:0 5px}main{display:flex;flex-direction:column-reverse}#desk{flex:1}.bar{height:42px;gap:2px;padding:0 8px}.tools button{min-width:22px;padding:0 5px}.tools{gap:2px}.crumb{gap:3px;font-size:12px}#ratio{min-width:40px;font-size:12px}.sep{margin:0 2px}
+aside{flex:none;width:100%;max-height:36dvh;border-right:0;border-top:1px solid var(--line);padding:12px 18px 4px;display:block}
+aside h1{font-size:18px;margin:6px 0}aside h2{margin-top:13px}p{font-size:14px;line-height:1.66;margin:6px 0 10px}
+aside footer{display:none}.index{grid-template-columns:1fr 1fr;gap:3px;margin:5px 0}.index a,.index button{font-size:13px}.index .chev{display:none}.checks button .chev{display:inline}.index.checks{grid-template-columns:1fr}.progress{margin:8px 0 10px}.progress a{height:25px}.navline{margin:9px 0 6px}hr{margin:12px 0}#mobile{display:flex;font-size:12px;min-width:39px;padding-left:5px}.crumb{display:none}
+main.full aside{display:none}.keys{display:none}
+}
+@media(max-width:510px){nav{gap:0;justify-content:space-between;overflow-y:hidden}nav a{font-size:clamp(10px,3.2vw,13px);padding:0 2px}.index{grid-template-columns:1fr}.tools button{font-size:12px}.tools{gap:1px}#dl{font-size:12px;min-width:52px}#paper{box-shadow:none}.brand span{border:0;padding-left:0}.navline a{padding:6px 4px}}
+@media print{aside,header,.bar{display:none!important}html,body,main,#desk,#viewport,#canvas,#paper{margin:0!important;padding:0!important;background:white!important;display:block!important;width:100%!important;height:auto!important;overflow:visible!important;outline:none!important;box-shadow:none!important}}
+</style></head>
+<body>
+<header>
+ <a href="#0" class="brand" aria-label="返回 Keel 架构总览"><svg viewBox="0 0 32 32" fill="none" stroke="#203943" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true"><path d="M2 20 16 13 30 20 16 28Z" fill="#d7eadd"/><path d="M2 15 16 8 30 15 16 23Z" fill="#fae9c9"/><path d="M2 10 16 3 30 10 16 18Z" fill="#deebf5"/></svg><b>Keel</b><span>架构图谱</span></a>
+ <nav aria-label="切换图纸"><a href="#0">架构总览</a><a href="#1">接入与任务</a><a href="#2">推理与工具</a><a href="#3">记忆与观测</a><a href="#4">完整拼图</a></nav>
+ <a id="start" class="action" href="#step1">跟着示例读　→</a>
+</header>
+<main>
+ <aside aria-label="阅读向导"><div id="guide" aria-live="polite"></div><footer><span id="version"></span><a href="#0">架构总览 ↑</a></footer></aside>
+ <section id="desk" aria-label="图纸">
+ <div class="bar"><button id="mobile">隐藏导读</button><div class="crumb" id="crumb"></div>
+ <div class="tools">
+  <button data-zoom="-1" aria-label="缩小">−</button><span id="ratio" aria-live="polite">100%</span><button data-zoom="1" aria-label="放大">+</button><i class="sep"></i>
+  <button id="wide">适宽</button><button id="whole">整图</button><i class="sep"></i><button id="dl">↓ SVG</button>
+ </div></div>
+ <div id="viewport" tabindex="0" aria-label="可滚动的架构图"><div id="canvas"><div id="paper"></div></div></div>
+ </section>
+</main>
+<script>
+const {docs,trail,groups,version,locations}=___DATA___
+const $=q=>document.querySelector(q),$$=q=>[...document.querySelectorAll(q)]
+const viewport=$('#viewport'),paper=$('#paper'),guide=$('#guide'),svgNS='http://www.w3.org/2000/svg'
+const ids=Object.keys(docs).filter(t=>/^\d[A-F]$/.test(t)).sort()
+let chosen=new Set([1,2,3]),page,step,from,doc,scale=1,fit='wide'
+const menu=['架构总览','接入与任务','推理与工具','记忆与观测','完整拼图']
+const sections=['','同一请求重试会不会执行两次？为什么用户还在排队就能点取消？从请求标识、受理事务和运行状态看起。','模型需要实时数据时，先提出工具请求。Keel 核对权限和参数，再把业务系统返回的数据交给模型。','把历史问答、长期事实和本轮任务分开看。读完前三张，再看一次成功回答如何落库、留下哪些线索。']
+const badge=t=>`<div class="badge">${t}</div>`
+const item=(href,id,label)=>`<a href="#${href}" data-g="${id[0]}"><b>${id}</b>${label}<span class="chev">›</span></a>`
+const help=`<div class="keys"><kbd>←</kbd> <kbd>→</kbd> 翻页　<kbd>Esc</kbd> 返回上层<br>使用 ＋ 和 − 缩放，放大后可滚动查看。</div>`
+const intro=`${badge('从这里开始')}<h1>一轮问答怎么跑完？</h1>
+<p>多个业务团队可以共用 Keel 来运行智能体。业务系统决定用户能查什么，模型判断还缺哪些信息，Keel 负责执行和记录。</p>
+<div class="navline"><a href="#intro">入门速览</a><a class="action" href="#step1">分步读图 →</a></div>
+<hr><h2>拆开看三个模块</h2><div class="index">${groups.map(g=>item(g.id,'0'+g.id,docs[g.id].name).replace('data-g="0"',`data-g="${g.id}"`)).join('')}</div>
+<a class="back" href="#4">查看 18 张小图如何组装　→</a>
+<hr><h2>图中常用词</h2><p><strong>Agent</strong>　业务注册的助手。<br><strong>Run</strong>　一次提问对应的运行。<br><strong>Hook</strong>　接入业务代码的位置。</p>${help}`
+const simple=`${badge('入门速览')}<h1>先看四个部分</h1><p>用户只看到一次提问和一次回答。中间可能经过多次模型调用，途中会读取记忆，最后还要写入数据库。</p><p class="quote">上海仓有货吗？一件寄到杭州运费多少？</p><p>用这个例子看一遍执行过程。假设商品已选定，库存和运费由业务系统提供。</p><div class="navline"><a href="#0">回到总览</a><a class="action" href="#step1">跟着示例读 →</a></div><hr>${help}`
+function boardGuide(){
+ const count=chosen.size
+ guide.innerHTML=badge('18 张分图  /  3 组能力')+`<h1>把模块拼成 Keel</h1><p>每列由六张小图组成。点击列标题打开分组图，点击任意小图查看细节。底部的八个步骤展示一次问答如何在三组之间传递。</p>
+ <h2>已拼入 ${count} 组 · ${count*6} 张图</h2>
+ <div class="index checks">${groups.map(g=>`<button data-g="${g.id}" data-check="${g.id}" aria-pressed="${chosen.has(g.id)}"><b>0${g.id}</b>${menu[g.id]}<span class="chev">${chosen.has(g.id)?'✓':'＋'}</span></button>`).join('')}</div>
+ <button class="action assemble" id="assemble">${count===3?'从第一组开始拼':count===2?'拼入最后一组　＋':'拼入下一组　＋'}</button>
+ ${count<3?'<button class="back" id="fill">显示完整拼图　→</button>':''}
+ <hr><a class="back" href="#step1">沿底部的例子分步阅读 →</a>
+ <p class="small">库存和运费是假设的业务查询，金额用于说明流程。导出 SVG 会保留完整拼图。</p>${help}`
+ $$('#guide [data-check]').forEach(b=>b.onclick=()=>toggleGroup(+b.dataset.check))
+ $('#assemble').onclick=()=>{
+  if(chosen.size===3){chosen=new Set([1]);updateBoard()}
+  else toggleGroup([1,2,3].find(x=>!chosen.has(x)))
+ }
+ if($('#fill'))$('#fill').onclick=()=>{chosen=new Set([1,2,3]);updateBoard()}
+}
+function toggleGroup(n){
+ if(chosen.has(n))chosen.delete(n)
+ else chosen.add(n)
+ updateBoard()
+}
+function element(name,props,text){
+ const t=document.createElementNS(svgNS,name)
+ for(const [k,v] of Object.entries(props))t.setAttribute(k,v)
+ if(text)t.textContent=text
+ return t
+}
+function updateBoard(){
+ boardGuide()
+ $$('#paper g[data-cluster]').forEach(g=>{
+   const n=+g.dataset.cluster,hidden=!chosen.has(n),hdr=g.querySelector('[data-page]')
+   g.querySelector('.cover')?.remove()
+   for(let el of g.querySelectorAll('[data-panel]'))el.setAttribute('display',hidden?'none':'inline')
+   hdr.style.opacity=hidden ? .63 : 1
+   if(hidden){
+    const cover=element('g',{class:'cover',role:'button',tabindex:0,'aria-label':'拼入'+menu[n]})
+    cover.append(element('rect',{x:40,y:585,width:1920,height:2140,rx:7,fill:'#f9fbfb',stroke:'#acb9bf','stroke-dasharray':'22 18','stroke-width':3}))
+    cover.append(element('text',{x:1000,y:1580,'font-size':145,'text-anchor':'middle',fill:'#426b81'},'＋'))
+    cover.append(element('text',{x:1000,y:1720,'font-size':62,'text-anchor':'middle',fill:'#3d5561'},'拼入模块 '+n+'　'+menu[n]))
+    cover.onclick=()=>toggleGroup(n)
+    cover.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();toggleGroup(n)}}
+    g.append(cover)
+   }
+ })
+}
+function sourceLines(d){
+ return `<details class="sources" ${step<0?'open':''}><summary>对应源码　${d.files.length} 个文件</summary>${d.files.map(f=>{
+   const loc=locations[f]
+   return loc?`<a href="../../${loc}" target="_blank" rel="noopener" title="${loc}"><span>↗</span> ${loc.split('/').pop()}</a>`:''
+ }).join('')}<div class="small">本地链接指向当前 Keel 项目中的源码。</div></details>`
+}
+function pager(a,b,prev,next){
+ return `<div class="navline">${a?`<a href="#${a}">← ${prev}</a>`:`<button disabled>← ${prev}</button>`}<a class="action" href="#${b}">${next} →</a></div>`
+}
+function route(){
+ const s=location.hash.substring(1),t=s.match(/^step([1-8])$/)
+ step=t?Number(t[1])-1:-1
+ page=step>=0?trail[step][0]:s.split('-')[0]
+ if(!Object.hasOwn(docs,page))page='0'
+ doc=docs[page]
+ const detail=ids.includes(page),group=page[0]
+ from=step>=0?'0':detail?(s.endsWith('-4')?'4':group):'0'
+ const parent=detail?(from==='4'?'4':group):page==='intro'?'0':page
+ $$('nav a').forEach((el,i)=>{
+  const selected=i===Number(parent)
+  el.classList.toggle('on',selected)
+  if(selected)el.setAttribute('aria-current','page')
+  else el.removeAttribute('aria-current')
+ })
+ const start=$('#start')
+ start.href=step>=0?'#0':'#step1';start.textContent=step>=0?'退出示例　×':'跟着示例读　→'
+ document.title=doc.name+' · Keel 架构图谱'
+ $('#version').textContent='Keel  /  '+version
+ $('#dl').textContent=page==='intro'?'↓ PNG':'↓ SVG'
+ $('#dl').title='保存当前图纸'
+ $('#crumb').innerHTML=detail?`<a href="#${from}">‹ ${menu[+from]}</a><b class="num" data-g="${group}">${page}</b><span>${doc.name}</span>`:`<span>${page==='intro'?'入门速览':page==='4'?'点击任意一张小图查看细节':page==='0'?'点击左侧分区或右侧的示例步骤展开':'模块 '+page+'　/　点击 A–F 分图展开'}</span>`
+ if(step>=0){
+   const [id,title,short,explain]=trail[step]
+   guide.innerHTML=badge('库存与运费　/　第 '+(step+1)+' 步，共 8 步')+`<h1>${title}</h1><div class="progress">${trail.map((r,i)=>`<a href="#step${i+1}" title="${r[1]}" class="${i===step?'here':i<step?'past':''}">${i+1}</a>`).join('')}</div>
+   <p>${explain}</p>${pager(step?'step'+step:null,step===7?'0':'step'+(step+2),'上一步',step===7?'回到总览':'下一步')}
+   <hr><span class="label">${id}　${doc.name}</span><p>${doc.caption}</p><a class="back" href="#${group}">展开${menu[group]}分组图　→</a>${sourceLines(doc)}${help}`
+ }else if(page==='intro')guide.innerHTML=simple
+ else if(page==='0')guide.innerHTML=intro
+ else if(detail){
+   const n=ids.indexOf(page),suffix=from==='4'?'-4':''
+   guide.innerHTML=badge('模块 '+page+'　/　'+menu[group])+`<h1>${doc.name}</h1><p>${doc.caption}</p>
+    ${pager(n?ids[n-1]+suffix:null,n===17?'4':ids[n+1]+suffix,'上一张',n===17?'完整拼图':'下一张')}
+    <a class="back" href="#${from}">‹ 回到${menu[from]}</a>${sourceLines(doc)}${help}`
+ }else if(page!=='4'){
+   guide.innerHTML=badge('模块 '+page+'　/　共 6 张分图')+`<h1>${doc.name}</h1><p>${sections[page]}</p>
+   <div class="index">${ids.filter(id=>id[0]===page).map(id=>item(id,id,docs[id].name)).join('')}</div><hr>
+   ${pager(String(+page-1),String(+page+1),page==='1'?'总览':'上一组',page==='3'?'完整拼图':'下一组')}${help}`
+ }
+ paper.innerHTML=doc.art||`<img alt="${doc.name}" src="${doc.src}">`
+ activate()
+ if(page==='4')updateBoard()
+ $('aside').scrollTop=0
+ const full=step>=0||detail||page==='4'||page==='intro'
+ fit=full?'whole':'wide'
+ size(true)
+}
+function activate(){
+ const routes=$$('#paper [data-page],#paper [data-panel],#paper [data-detail]')
+ let stepNumber=0
+ for(const g of routes){
+  const d=g.dataset, key=d.page||d.panel||d.detail
+  const target=d.detail?('step'+(++stepNumber)):key+(page==='4'&&d.panel?'-4':'')
+  g.classList.add('pick')
+  g.setAttribute('tabindex','0')
+  g.setAttribute('role','link')
+  g.setAttribute('aria-label',d.detail?trail[stepNumber-1][1]:docs[key].name)
+  const rect=g.getBBox()
+  g.append(element('rect',{class:'tile',x:rect.x-4,y:rect.y-4,width:rect.width+8,height:rect.height+8,rx:6,fill:'transparent','pointer-events':'all'}))
+  g.onclick=()=>{location.hash=target}
+  g.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();location.hash=target}}
+ }
+}
+function size(reset=false){
+ const pad=parseFloat(getComputedStyle($('#canvas')).paddingLeft)
+ const w=viewport.clientWidth-2*pad,h=viewport.clientHeight-2*pad
+ if(fit)scale=fit==='wide'?w/doc.width:Math.min(w/doc.width,h/doc.height)
+ scale=Math.max(.035,Math.min(4,scale))
+ paper.style.width=(doc.width*scale).toFixed(2)+'px'
+ paper.style.height=(doc.height*scale).toFixed(2)+'px'
+ $('#ratio').textContent=Math.round(scale*100)+'%'
+ for(const t of ['whole','wide'])$('#'+t).classList.toggle('active',fit===t)
+ if(reset)viewport.scrollTo(0,0)
+}
+function zoom(direction){
+ const fx=(viewport.scrollLeft+viewport.clientWidth/2-paper.offsetLeft)/paper.clientWidth
+ const fy=(viewport.scrollTop+viewport.clientHeight/2-paper.offsetTop)/paper.clientHeight
+ fit='';scale*=direction>0?1.25:.8;size()
+ viewport.scrollLeft=fx*paper.clientWidth+paper.offsetLeft-viewport.clientWidth/2
+ viewport.scrollTop=fy*paper.clientHeight+paper.offsetTop-viewport.clientHeight/2
+}
+for(const b of $$('.tools [data-zoom]'))b.onclick=()=>zoom(+b.dataset.zoom)
+for(const t of ['whole','wide'])$('#'+t).onclick=()=>{fit=t;size(true)}
+$('#mobile').onclick=()=>{const closed=$('main').classList.toggle('full');$('#mobile').textContent=closed?'显示导读':'隐藏导读';size()}
+$('#dl').onclick=()=>{
+ const a=document.createElement('a'),binary=!!doc.src
+ a.download=doc.file+(binary?'.png':'.svg')
+ a.href=doc.src||URL.createObjectURL(new Blob([doc.art],{type:'image/svg+xml;charset=utf-8'}))
+ document.body.append(a);a.click();a.remove()
+ if(!binary)setTimeout(()=>URL.revokeObjectURL(a.href),4000)
+}
+window.addEventListener('keydown',e=>{
+ if(e.metaKey||e.ctrlKey||e.altKey)return
+ if(e.key==='Escape')location.hash=from
+ else if(e.key==='+'||e.key==='=')zoom(1)
+ else if(e.key==='-')zoom(-1)
+ else if(e.key==='ArrowRight'||e.key==='ArrowLeft'){
+  const sign=e.key==='ArrowRight'?1:-1
+  e.preventDefault()
+  if(step>=0){const t=step+sign;location.hash=t<0||t>=trail.length?'0':'step'+(t+1)}
+  else if(ids.includes(page)){
+   const key=ids[ids.indexOf(page)+sign]
+   location.hash=key?key+(from==='4'?'-4':''):sign>0?'4':'0'
+  }else if(page==='intro')location.hash='0'
+  else location.hash=String(Math.min(4,Math.max(0,Number(page)+sign)))
+ }
+})
+new ResizeObserver(()=>{if(doc&&fit)size()}).observe(viewport)
+addEventListener('hashchange',route)
+route()
+</script></body></html>
