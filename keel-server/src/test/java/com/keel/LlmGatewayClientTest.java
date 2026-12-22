@@ -34,9 +34,14 @@ class LlmGatewayClientTest {
                 var model = new LlmGatewayClient(url, "", "test", "", effort, true, null, json, limits);
                 assertEquals("ok", model.complete(List.of(), List.of()).content());
                 assertEquals(8192, received.get().path("max_tokens").asInt());
+                assertEquals(0.0, received.get().path("temperature").asDouble(), 1e-9);
                 assertEquals(!effort.isEmpty(), received.get().has("reasoning_effort"));
                 assertEquals(effort, received.get().path("reasoning_effort").asText());
             }
+            var warm = new LlmGatewayClient(url, "", "test", "", "medium", 0.7, true, null, json, limits);
+            assertEquals("ok", warm.complete(List.of(), List.of()).content());
+            assertEquals(0.7, received.get().path("temperature").asDouble(), 1e-9);
+            assertEquals("medium", received.get().path("reasoning_effort").asText());
         } finally {
             server.stop(0);
         }

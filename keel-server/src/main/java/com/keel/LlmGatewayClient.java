@@ -34,23 +34,35 @@ public class LlmGatewayClient implements LlmClient {
     private final CredentialStore credentials;
     private final String modelName;
     private final String reasoningEffort;
+    private final double temperature;
     private final RunLimits limits;
     private final boolean streaming;
     private final ObjectMapper mapper;
     private final HttpClient http = HttpClient.newHttpClient();
 
+    LlmGatewayClient(
+            String endpoint, String apiKey, String modelName, String alias,
+            String reasoningEffort, boolean streaming,
+            CredentialStore credentials, ObjectMapper mapper, RunLimits limits
+    ) {
+        this(endpoint, apiKey, modelName, alias, reasoningEffort, 0.0, streaming, credentials, mapper, limits);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
     public LlmGatewayClient(
             @Value("${keel.model-url:}") String endpoint,
             @Value("${keel.model-key:}") String apiKey,
             @Value("${keel.model:}") String modelName,
             @Value("${KEEL_MODEL_CREDENTIAL:}") String alias,
             @Value("${keel.reasoning-effort:}") String reasoningEffort,
+            @Value("${keel.temperature:0}") double temperature,
             @Value("${keel.model-stream}") boolean streaming,
             CredentialStore credentials, ObjectMapper mapper, RunLimits limits
     ) {
         this.streaming = streaming;
         this.limits = limits;
         this.reasoningEffort = reasoningEffort.trim();
+        this.temperature = temperature;
         this.credentials = credentials;
         this.alias = alias;
         this.endpoint = endpoint == null ? "" : endpoint.trim();
@@ -76,7 +88,7 @@ public class LlmGatewayClient implements LlmClient {
         }
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("model", modelName);
-        body.put("temperature", 0);
+        body.put("temperature", temperature);
         body.put("max_tokens", limits.maxOutputTokens());
         if (preview != null) {
             body.put("stream",true);
